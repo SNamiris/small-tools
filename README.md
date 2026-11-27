@@ -1,0 +1,8 @@
+# Small Tools
+
+实用小工具合集。
+
+| 工具 | 用途 |
+| --- | --- |
+| [B 站字幕提取器](./billbill字幕提取/bilibili-subtitle-extractor.user.js) | 提取 B 站视频字幕，支持导出 SRT、TXT 和 JSON。 |
+| [模型站预览与简介下载器](./model-site-preview-downloader/model-site-preview-downloader.user.js) | 保存模之屋（Aplaybox）、BowlRoll 和 BOOTH 的模型预览与简介。原脚本署名 SMatsuri。 |
