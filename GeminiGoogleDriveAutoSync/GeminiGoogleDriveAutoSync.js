@@ -1,30 +1,31 @@
 // ==UserScript==
 // @name         Gemini Notebook 一键同步到 Google Drive
 // @namespace    local.notebook.sync
-// @version      2.9
-// @description  将对话、笔记或整个笔记本一键保存到 Google Drive，含 Markdown 和本地图片。
+// @version      3.0
+// @description  通过 Gemini 和 Notebook 接口直接保存对话、笔记、来源与图片到 Google Drive。
 // @match        https://gemini.google.com/*
 // @match        https://notebook.google.com/*
 // @match        https://notebooklm.google.com/*
+// @noframes
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
 // @grant        GM_registerMenuCommand
+// @connect      gemini.google.com
 // @connect      script.google.com
 // @connect      script.googleusercontent.com
 // @connect      googleusercontent.com
+// @connect      lh3.google.com
 // @connect      gstatic.com
 // ==/UserScript==
 
 (function () {
   "use strict";
 
-  const SYNC_VERSION = "2.9";
-  // ===================== 默认非敏感选项 =====================
-  // 是否包含模型的思考过程（折叠的 thinking 区块）
-  const INCLUDE_THINKING = false;
-  // ==========================================================
+  const SYNC_VERSION = "3.0";
+  const GEMINI = "https://gemini.google.com";
+  const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
 
   const STORE_KEYS = {
     webhookUrl: "gas_webhook_url",
@@ -36,14 +37,14 @@
 
   const PANEL_ID = "nb-sync-drive-panel";
   const MODAL_ID = "nb-sync-settings-modal";
-
   const state = {
     isSyncing: false,
     abortRequested: false,
-    pendingNotebookClick: null,
-    openNote: null
+    controller: null,
+    account: "",
+    selected: null,
+    statusUntil: 0
   };
-
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   // ===================== 本地配置读写（油猴私有存储） =====================
@@ -81,7 +82,7 @@
 
   // ===================== chatId -> 笔记本归属映射表 =====================
   function getChatNotebookMap() {
-    const raw = GM_getValue(STORE_KEYS.chatNotebookMap, {});
+    const raw = GM_getValue(indexKey(), {});
     return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
   }
 
@@ -112,19 +113,19 @@
       }
     }
     if (changed) {
-      GM_setValue(STORE_KEYS.chatNotebookMap, map);
+      GM_setValue(indexKey(), map);
     }
   }
 
   function clearChatNotebookMap() {
-    GM_deleteValue(STORE_KEYS.chatNotebookMap);
+    GM_deleteValue(indexKey());
   }
 
   // 注册油猴菜单命令
   if (typeof GM_registerMenuCommand === "function") {
     GM_registerMenuCommand("⚙️ 配置 Webhook / Token", () => openSettingsModal());
     GM_registerMenuCommand("🗑️ 清空对话-笔记本归属索引", () => {
-      if (confirm("确认清空已记录的“对话 → 笔记本”归属索引缓存吗？重新进入笔记本页面会自动重建。")) {
+      if (confirm("确认清空已记录的“对话 → 笔记本”归属索引缓存吗？下次读取笔记本目录时会重建。")) {
         clearChatNotebookMap();
         refreshPanel();
         alert("已清空归属索引缓存。");
@@ -273,7 +274,7 @@
     );
     box.appendChild(makeField("Secret Token", tokenRow, "与 Google Apps Script 里的校验 Token 一致"));
     box.appendChild(
-      makeField("指定同步的笔记本 ID（可选）", idsInput, "留空则所有笔记本均生效；普通单条对话始终支持同步（每条对话均单独保存为 .md 文件）")
+      makeField("指定同步的笔记本 ID（可选）", idsInput, "留空则所有笔记本均生效。普通独立对话不受影响。")
     );
 
     const actions = document.createElement("div");
@@ -361,346 +362,7 @@
     document.body.appendChild(overlay);
   }
 
-  // ===================== 路由与归属识别（区分笔记本条目 vs 普通单条） =====================
-  function extractChatIdFromPath(path) {
-    const m = (path || "").match(/\/(?:app|gem\/[^/?#]+|chat)\/([^/?#]+)/);
-    return m ? m[1] : null;
-  }
-
-  function parseRoute(urlStr = location.href) {
-    const url = new URL(urlStr, location.href);
-    const path = url.pathname;
-    const nbMatch = path.match(/\/notebook\/([^/?#]+)(?:\/(?:[^/?#]+\/)*([^/?#]+))?\/?$/);
-    const chatId = extractChatIdFromPath(path);
-    let itemParamId = null;
-    for (const [k, v] of url.searchParams.entries()) {
-      if (v && /^(?:item|note|chat|conversation|artifact|source|entry|doc)(?:Id|_id)?$/i.test(k)) {
-        itemParamId = v;
-        break;
-      }
-    }
-    if (!itemParamId && url.hash && !/^#\/?$/.test(url.hash)) {
-      itemParamId = url.hash.slice(1);
-    }
-
-    return {
-      host: url.hostname,
-      path,
-      href: url.href,
-      notebookId: nbMatch ? nbMatch[1] : null,
-      subItemId: nbMatch && nbMatch[2] ? nbMatch[2] : null,
-      chatId,
-      itemParamId,
-      hasItemParam: Boolean(itemParamId)
-    };
-  }
-
-  function findCachedNotebookTitleById(notebookId) {
-    if (!notebookId) return "";
-    const map = getChatNotebookMap();
-    for (const key of Object.keys(map)) {
-      const item = map[key];
-      if (
-        item &&
-        item.notebookId === notebookId &&
-        item.notebookTitle &&
-        !GENERIC_TITLE_RE.test(item.notebookTitle)
-      ) {
-        return item.notebookTitle;
-      }
-    }
-    return "";
-  }
-
-  function findNotebookTitleFromLink(notebookId) {
-    if (!notebookId) return "";
-    const anchors = Array.from(document.querySelectorAll('a[href*="/notebook/"]'));
-    for (const a of anchors) {
-      if (a.closest(`#${PANEL_ID}, #${MODAL_ID}`)) continue;
-      try {
-        const r = parseRoute(a.getAttribute("href"));
-        if (r.notebookId !== notebookId || r.subItemId || r.hasItemParam) continue;
-      } catch (_) {
-        continue;
-      }
-      const text = getCleanTextWithoutIcons(a);
-      if (
-        text &&
-        text.length <= 100 &&
-        !/^(返回|back|notebook|笔记本|home|首页)$/i.test(text) &&
-        !GENERIC_TITLE_RE.test(text)
-      ) {
-        return text;
-      }
-    }
-    return "";
-  }
-
-  // 从当前页面主区域/顶栏的 DOM 面包屑识别所属笔记本（排除左侧全局导航栏）
-  function detectNotebookFromDom() {
-    const anchors = Array.from(document.querySelectorAll('a[href*="/notebook/"]'));
-    for (const a of anchors) {
-      if (!isElementVisible(a)) continue;
-      if (
-        a.closest(
-          'nav, aside, [role="navigation"], bard-sidenav, side-navigation-content, [class*="sidenav"], user-query, model-response, chat-message, message-content, #nb-sync-drive-panel, #nb-sync-settings-modal'
-        )
-      ) {
-        continue;
-      }
-      let url;
-      try {
-        url = new URL(a.getAttribute("href"), location.origin);
-      } catch (_) {
-        continue;
-      }
-      const { notebookId, subItemId, hasItemParam } = parseRoute(url.href);
-      if (url.origin !== location.origin || !notebookId || subItemId || hasItemParam) continue;
-      const rawText = getCleanTextWithoutIcons(a);
-      const isGenericLink =
-        !rawText ||
-        rawText.length > 100 ||
-        /^(返回|back|notebook|笔记本|home|首页)$/i.test(rawText) ||
-        GENERIC_TITLE_RE.test(rawText);
-      const notebookTitle = !isGenericLink
-        ? rawText
-        : findNotebookTitleFromLink(notebookId) ||
-          findCachedNotebookTitleById(notebookId) ||
-          `Notebook_${notebookId.slice(0, 8)}`;
-
-      return { notebookId, notebookTitle };
-    }
-    return null;
-  }
-
-  // 在笔记本总览页监听点击主区域条目，仅在 6 秒内跳入具体对话时建立归属绑定（自动同步期间跳过）
-  document.addEventListener(
-    "click",
-    (e) => {
-      if (state.isSyncing) return;
-      const route = parseRoute();
-      if (!route.notebookId || route.subItemId || route.hasItemParam) return;
-      const target = e.target;
-      if (!(target instanceof Element)) return;
-      if (target.closest(EXCLUDE_ANCESTOR_SELECTOR)) return;
-      const item = findNotebookItems().find(it => it.el.contains(target));
-      if (!item) return;
-
-      const notebookTitle = getNotebookTitle(route.notebookId);
-      const chatId = item.href && parseRoute(item.href).chatId;
-      const entry = {
-        notebookId: route.notebookId, notebookTitle, itemTitle: item.title,
-        stableId: item.stableId, href: item.href
-      };
-      state.openNote = null;
-      if (chatId) {
-        saveChatNotebookEntries([{ ...entry, chatId }]);
-        state.pendingNotebookClick = null;
-        return;
-      }
-      state.pendingNotebookClick = {
-        ...entry,
-        clickedAt: Date.now()
-      };
-    },
-    true
-  );
-
-  // 判断当前对话属于哪个笔记本，还是未放到笔记本的普通单条
-  function resolveCurrentNotebookMembership(route = parseRoute()) {
-    const pending = state.pendingNotebookClick;
-    if (route.chatId && pending && !pending.href && Date.now() - pending.clickedAt <= 6000) {
-      state.pendingNotebookClick = null;
-      saveChatNotebookEntries([{ ...pending, chatId: route.chatId }]);
-    }
-    // 证据 1：URL 本身就在 /notebook/<id> 下
-    if (route.notebookId) {
-      const clicked = state.openNote?.entry;
-      const fromIndex = (route.subItemId || route.hasItemParam) &&
-        findCachedNotebookTitleById(route.notebookId);
-      const title = (clicked?.notebookId === route.notebookId && clicked.notebookTitle) ||
-        fromIndex || getNotebookTitle(route.notebookId);
-      return {
-        inNotebook: true,
-        source: "url",
-        notebookId: route.notebookId,
-        notebookTitle: sanitizeFileName(title)
-      };
-    }
-
-    // 证据 2：页面主区域/顶栏存在指向所属笔记本的面包屑链接
-    const fromDom = detectNotebookFromDom();
-    if (fromDom) {
-      if (route.chatId) {
-        saveChatNotebookEntries([
-          {
-            chatId: route.chatId,
-            notebookId: fromDom.notebookId,
-            notebookTitle: fromDom.notebookTitle
-          }
-        ]);
-      }
-      return {
-        inNotebook: true,
-        source: "dom",
-        notebookId: fromDom.notebookId,
-        notebookTitle: sanitizeFileName(fromDom.notebookTitle)
-      };
-    }
-
-    // 证据 3：命中本地持久化的 chatId -> 笔记本索引表
-    if (route.chatId) {
-      const cached = getChatNotebookMap()[route.chatId];
-      if (cached && cached.notebookId) {
-        let resolvedTitle = cached.notebookTitle || "";
-        if (!resolvedTitle || GENERIC_TITLE_RE.test(resolvedTitle)) {
-          resolvedTitle =
-            findNotebookTitleFromLink(cached.notebookId) ||
-            findCachedNotebookTitleById(cached.notebookId) ||
-            `Notebook_${cached.notebookId.slice(0, 8)}`;
-        }
-        return {
-          inNotebook: true,
-          source: "index",
-          notebookId: cached.notebookId,
-          notebookTitle: sanitizeFileName(resolvedTitle)
-        };
-      }
-    }
-
-    // 无归属证据 -> 普通单条对话（同步至 Gemini_Sync 根目录）
-    return {
-      inNotebook: false,
-      source: "none",
-      notebookId: null,
-      notebookTitle: ""
-    };
-  }
-
-  function buildTargetFolderPath(membership) {
-    if (membership && membership.inNotebook && membership.notebookTitle) {
-      return ["Notebook", sanitizeFileName(membership.notebookTitle)];
-    }
-    return [];
-  }
-
-  function formatDisplayTargetPath(folderPath) {
-    return folderPath && folderPath.length > 0
-      ? `Gemini_Sync/${folderPath.join("/")}`
-      : "Gemini_Sync（根目录）";
-  }
-
-  function isNotebookAllowedByTargetIds(notebookId) {
-    const { targetNotebookIds } = getConfig();
-    if (targetNotebookIds.length === 0) return true;
-    return Boolean(notebookId && targetNotebookIds.includes(notebookId));
-  }
-
-  function indexCurrentNotebookItems(notebookId, notebookTitle) {
-    if (!notebookId) return;
-    const items = findNotebookItems();
-    const entries = [];
-    for (const item of items) {
-      if (!item.href) continue;
-      try {
-        const u = new URL(item.href, location.origin);
-        const chatId = extractChatIdFromPath(u.pathname);
-        if (chatId) {
-          entries.push({ chatId, notebookId, notebookTitle, itemTitle: item.title });
-        }
-      } catch (_) {}
-    }
-    if (entries.length > 0) {
-      saveChatNotebookEntries(entries);
-    }
-  }
-
-  function getMainContainer() {
-    return (
-      document.querySelector("main") ||
-      document.querySelector('[role="main"]') ||
-      document.body
-    );
-  }
-
-  function isVisuallyHidden(el) {
-    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
-    if (
-      el.closest(
-        ".cdk-visually-hidden, .sr-only, .visually-hidden, [aria-hidden='true']"
-      )
-    ) {
-      return true;
-    }
-    const style = window.getComputedStyle(el);
-    if (style.clip === "rect(0px, 0px, 0px, 0px)" || style.clip === "rect(0px 0px 0px 0px)") {
-      return true;
-    }
-    if (style.clipPath === "inset(50%)" || style.clipPath === "inset(100%)") {
-      return true;
-    }
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 1 && rect.height <= 1 && style.overflow === "hidden") {
-      return true;
-    }
-    return false;
-  }
-
-  function isElementVisible(el) {
-    if (!el || !el.isConnected) return false;
-    const style = window.getComputedStyle(el);
-    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
-      return false;
-    }
-    if (isVisuallyHidden(el)) return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  }
-
-  function getCleanTextWithoutIcons(el) {
-    if (!el) return "";
-    const parts = [];
-    const walk = (node) => {
-      if (!node) return;
-      if (node.nodeType === Node.TEXT_NODE) {
-        parts.push(node.nodeValue || "");
-        return;
-      }
-      if (node.nodeType !== Node.ELEMENT_NODE) return;
-      const tag = node.tagName;
-      if (tag === "MAT-ICON" || tag === "SVG" || tag === "SCRIPT" || tag === "STYLE") {
-        return;
-      }
-      if (node !== el) {
-        if (tag === "BUTTON") return;
-        const role = (node.getAttribute("role") || "").toLowerCase();
-        if (role === "button" || role === "menuitem" || role === "menu" || role === "toolbar") {
-          return;
-        }
-      }
-      const cls = typeof node.className === "string" ? node.className : "";
-      if (
-        /\b(google-symbols|material-icons|material-symbols|cdk-visually-hidden|sr-only|visually-hidden)\b/.test(
-          cls
-        )
-      ) {
-        return;
-      }
-      if (node.getAttribute("aria-hidden") === "true") return;
-      for (const child of node.childNodes) {
-        walk(child);
-      }
-    };
-    walk(el);
-    return parts.join(" ").replace(/\s+/g, " ").trim();
-  }
-
-  function dedupeNestedElements(elements) {
-    const arr = Array.from(elements);
-    return arr.filter((el) => !arr.some((other) => other !== el && other.contains(el)));
-  }
-
-  // ===================== 标题获取 =====================
+  // 页面只负责当前地址、标题、所选条目与按钮。目录和正文均由 RPC 提供。
   const GENERIC_TITLE_RE =
     /^(google gemini|gemini|gemini notebook|notebooklm|与\s*gemini\s*对话|chat\s+with\s+gemini|新对话|new chat|untitled notebook|未命名笔记本|笔记本|notebook|对话|chats?|来源|sources?|文件|files?|工作室|studio|首页|home)$/i;
 
@@ -710,322 +372,354 @@
       .replace(/\s*[-–—|]\s*(Google Gemini|Gemini Notebook|NotebookLM|Gemini|与\s*Gemini\s*对话|Chat with Gemini)\s*$/i, "")
       .trim();
   }
+  const VALID_ID = /^[\w-]{1,160}$/;
+  const CHAT_ID = /^c_[\w-]+$/;
 
-  const NOTE_EDITOR_SELECTOR = 'note-editor, .note-editor, [data-test-id*="note-editor"], [data-test-id*="artifact-viewer"], [class*="note-detail"]';
-  const NOTE_BODY_SELECTOR = '[data-test-id*="note-content"], [data-test-id*="artifact-content"], [data-test-id*="source-content"], .note-content';
-  const EDITOR_TEXT_SELECTOR = NOTE_BODY_SELECTOR + ", .ql-editor, .ProseMirror";
-  const NOTE_TITLE_SELECTOR = '[data-test-id="note-title"], [data-testid="note-title"], .note-title, .artifact-title, [data-test-id="artifact-title"], input[aria-label*="标题"], input[aria-label*="title" i], textarea[aria-label*="标题"], textarea[aria-label*="title" i]';
-  const OUTSIDE_NOTEBOOK_TITLE = `${NOTE_EDITOR_SELECTOR}, ${EDITOR_TEXT_SELECTOR}, [role="dialog"], #${PANEL_ID}, #${MODAL_ID}, user-query, model-response, chat-message, article, [role="article"]`;
-
-  const TRAILING_ACTION_LABEL_RE =
-    /\s+(?:添加来源|添加笔记|添加文件|新建对话|新对话|分享|共享|设置|更多|编辑|add sources?|add notes?|add files?|new chat|share|settings|more|edit)$/i;
-
-  function cleanNotebookTitleText(raw) {
-    let text = String(raw || "").replace(/\s+/g, " ").trim();
-    // 去除标题栏中紧邻的动作按钮文字（如“添加来源”）。
-    while (TRAILING_ACTION_LABEL_RE.test(text)) {
-      text = text.replace(TRAILING_ACTION_LABEL_RE, "").trim();
-    }
-    return text;
-  }
-
-  function getNotebookTitle(notebookId) {
-    const main = getMainContainer();
-
-    // 1. 优先读取明确的笔记本标题输入框
-    const inputSelectors = [
-      'input[aria-label*="标题"]',
-      'input[aria-label*="title" i]',
-      'input[aria-label*="Notebook" i]',
-      'textarea[aria-label*="标题"]',
-      'textarea[aria-label*="title" i]'
-    ];
-    for (const sel of inputSelectors) {
-      const els = Array.from(document.querySelectorAll(sel));
-      for (const el of els) {
-        if (!isElementVisible(el) || el.closest(OUTSIDE_NOTEBOOK_TITLE)) continue;
-        if (/笔记标题|(?:note|artifact) title/i.test(el.getAttribute("aria-label") || "")) continue;
-        const text = cleanNotebookTitleText(el.value || "");
-        if (text && text.length <= 120 && !GENERIC_TITLE_RE.test(text)) return text;
-      }
-    }
-
-    // 2. 遍历 <main> 中所有可见的一级标题（跳过 .cdk-visually-hidden 的“与 Gemini 对话”与对话消息内标题）
-    const h1Els = Array.from(main.querySelectorAll('h1, [role="heading"][aria-level="1"]'));
-    for (const el of h1Els) {
-      if (!isElementVisible(el)) continue;
-      if (el.closest(OUTSIDE_NOTEBOOK_TITLE)) continue;
-      const text = cleanNotebookTitleText(getCleanTextWithoutIcons(el));
-      if (text && text.length <= 120 && !GENERIC_TITLE_RE.test(text)) return text;
-    }
-
-    // 3. 读取专用标题叶子节点（排除包含操作按钮的外层 container/row/bar/header 容器）
-    const titleNodeSelectors = [
-      '[data-test-id*="notebook-title"]',
-      '[data-test-id*="project-title"]',
-      '[class*="notebook-title"]',
-      '[class*="project-title"]',
-      '[class*="folder-title"]'
-    ];
-    for (const sel of titleNodeSelectors) {
-      const visible = Array.from(document.querySelectorAll(sel)).filter(
-        (el) => isElementVisible(el) && !el.closest(OUTSIDE_NOTEBOOK_TITLE)
-      );
-      // 优先最内层叶子节点，避免外层容器把“添加来源”等旁侧按钮文字拼进来
-      const innermost = dedupeKeepInnermost(visible);
-      for (const el of innermost) {
-        const sig = `${typeof el.className === "string" ? el.className : ""} ${
-          el.getAttribute("data-test-id") || ""
-        }`.toLowerCase();
-        if (/\b(container|wrapper|bar|row|header|actions)\b/.test(sig)) {
-          const innerHeading = el.querySelector('h1, h2, h3, [role="heading"], input, textarea');
-          if (innerHeading && isElementVisible(innerHeading)) {
-            const innerText = cleanNotebookTitleText(
-              "value" in innerHeading && innerHeading.value
-                ? innerHeading.value
-                : getCleanTextWithoutIcons(innerHeading)
-            );
-            if (innerText && innerText.length <= 120 && !GENERIC_TITLE_RE.test(innerText)) {
-              return innerText;
-            }
-          }
-          continue;
-        }
-        const text = cleanNotebookTitleText(
-          "value" in el && el.value ? String(el.value) : getCleanTextWithoutIcons(el)
-        );
-        if (text && text.length <= 120 && !GENERIC_TITLE_RE.test(text)) return text;
-      }
-    }
-
-    // 4. 回退读取左侧栏/页面中精确指向当前 notebookId 的链接文字（最干净，不含“添加来源”等顶栏按钮）
-    const fromLink = cleanNotebookTitleText(findNotebookTitleFromLink(notebookId));
-    if (fromLink && !GENERIC_TITLE_RE.test(fromLink)) return fromLink;
-
-    // 5. 回退读取 <main> 中的二级标题
-    const h2Els = Array.from(main.querySelectorAll('h2, [role="heading"][aria-level="2"]'));
-    for (const el of h2Els) {
-      if (!isElementVisible(el)) continue;
-      if (el.closest(OUTSIDE_NOTEBOOK_TITLE)) continue;
-      const text = cleanNotebookTitleText(getCleanTextWithoutIcons(el));
-      if (text && text.length <= 120 && !GENERIC_TITLE_RE.test(text)) return text;
-    }
-
-    // 6. 回退读取 document.title 或历史缓存
-    const fromDoc = cleanNotebookTitleText(cleanDocTitle());
-    if (fromDoc && !GENERIC_TITLE_RE.test(fromDoc)) return fromDoc;
-
-    const fromCache = cleanNotebookTitleText(findCachedNotebookTitleById(notebookId));
-    if (fromCache && !GENERIC_TITLE_RE.test(fromCache)) return fromCache;
-
-    return `Notebook_${(notebookId || "unknown").slice(0, 8)}`;
-  }
-
-  function sameItemRoute(current, target) {
-    if (current.host !== target.host) return false;
-    if (target.chatId) return current.chatId === target.chatId;
-    if (!target.notebookId || current.notebookId !== target.notebookId) return false;
-    return Boolean(target.subItemId || target.itemParamId) &&
-      current.subItemId === target.subItemId && current.itemParamId === target.itemParamId;
-  }
-
-  function findLinkedItemTitle(route) {
-    if (!route.chatId && !route.subItemId && !route.itemParamId) return "";
-    const links = document.querySelectorAll('a[href], [data-conversation-id], [data-chat-id], [data-note-id]');
-    for (const el of links) {
-      if (el.closest(OUTSIDE_NOTEBOOK_TITLE) || el.querySelector("user-query, model-response, chat-message")) continue;
-      if (el.matches("a[href]")) {
-        if (!isMatchingLink(el, route)) continue;
-      } else {
-        const id = el.getAttribute("data-conversation-id") || el.getAttribute("data-chat-id") ||
-          el.getAttribute("data-note-id");
-        if (!id || id !== (route.chatId || route.subItemId || route.itemParamId)) continue;
-      }
-      const title = extractItemTitle(el);
-      if (title && !GENERIC_TITLE_RE.test(title) && !IGNORE_ITEM_TEXT_RE.test(title)) return title;
-    }
-    return "";
-  }
-
-  function isMatchingLink(el, route) {
-    try {
-      return sameItemRoute(route, parseRoute(el.getAttribute("href")));
-    } catch (_) {
-      return false;
-    }
-  }
-
-  function getNoteTitle(root) {
-    const scope = root.closest('[role="dialog"]') || root.closest(NOTE_EDITOR_SELECTOR) ||
-      root.closest("article, [role='article']") || root;
-    if (scope === root && root.matches(NOTE_BODY_SELECTOR)) {
-      // 编辑器标题输入框可能与正文并列，只接受相邻的明确标题字段。
-      const sibling = root.previousElementSibling;
-      const field = sibling?.matches(NOTE_TITLE_SELECTOR) ? sibling : sibling?.querySelector(NOTE_TITLE_SELECTOR);
-      if (field && isElementVisible(field)) {
-        const text = (field.value || getCleanTextWithoutIcons(field)).trim();
-        if (text && !GENERIC_TITLE_RE.test(text)) return text;
-      }
-    }
-    for (const selector of [NOTE_TITLE_SELECTOR, 'header h1, header h2, h1, h2, [role="heading"]']) {
-      for (const el of scope.querySelectorAll(selector)) {
-        if (!isElementVisible(el) || el.closest(EDITOR_TEXT_SELECTOR)) continue;
-        const title = (el.value || el.querySelector("input, textarea")?.value || getCleanTextWithoutIcons(el)).trim();
-        if (title && !GENERIC_TITLE_RE.test(title)) return title;
-      }
-    }
-    return "";
-  }
-
-  // 无独立链接的卡片只在它刚打开的详情面板内复用标题，关闭面板后即失效。
-  function selectedNoteEntry(route, root) {
-    if (state.openNote?.root !== root || state.openNote?.href !== route.href) state.openNote = null;
-    const pending = state.pendingNotebookClick;
-    if (root && pending && route.notebookId === pending.notebookId && Date.now() - pending.clickedAt <= 6000 &&
-        (!pending.href || sameItemRoute(route, parseRoute(pending.href)) || !route.hasItemParam && !route.subItemId)) {
-      state.openNote = { root, href: route.href, entry: pending };
-      state.pendingNotebookClick = null;
-    }
-    return state.openNote?.entry;
-  }
-
-  function getConversationTitle({ route, membership, turns, noteRoot, bodyMd, itemTitle, images }) {
-    const notebookName = membership.notebookTitle;
-    const usable = text => text && !GENERIC_TITLE_RE.test(text) &&
-      (!notebookName || sanitizeFileName(text) !== notebookName);
-    if (noteRoot) {
-      const noteTitle = getNoteTitle(noteRoot);
-      if (noteTitle) return noteTitle;
-    }
-    if (itemTitle && !GENERIC_TITLE_RE.test(itemTitle)) return itemTitle;
-    // 同一 URL 下的抽屉和笔记本主对话不能借用背景页面的标题。
-    if (route.notebookId && !route.chatId && !route.subItemId && !route.hasItemParam) {
-      if (!noteRoot) return "笔记本主对话";
-    } else if (!noteRoot || !route.chatId) {
-      const linked = findLinkedItemTitle(route);
-      if (linked) return linked;
-      const indexed = route.chatId && getChatNotebookMap()[route.chatId]?.itemTitle;
-      if (indexed && !GENERIC_TITLE_RE.test(indexed)) return indexed;
-      const docTitle = cleanDocTitle();
-      if (usable(docTitle)) return docTitle;
-      if (!noteRoot) {
-        const selectors = [
-          '[aria-current="page"], .conversation[aria-selected="true"], .conversation.selected, .conversation.active',
-          'header .conversation-title, [role="banner"] [data-test-id="conversation-title"], main > .conversation-title, main > [data-test-id="conversation-title"], main h1, [role="main"] h1'
-        ];
-        for (const selector of selectors) {
-          for (const el of document.querySelectorAll(selector)) {
-            if (!isElementVisible(el) || el.closest(OUTSIDE_NOTEBOOK_TITLE)) continue;
-            if (el.closest('[role="listitem"], .conversation-item, [data-test-id="conversation-item"]') &&
-                !el.closest('[aria-current="page"], [aria-selected="true"], .selected, .active')) continue;
-            const a = el.closest("a[href]") || el.querySelector("a[href]");
-            if (a && !isMatchingLink(a, route)) continue;
-            if (!a && el.closest("nav, aside, [role='navigation'], bard-sidenav") &&
-                !el.matches(".conversation, .conversation-title") && !el.querySelector(".conversation-title")) continue;
-            const title = extractItemTitle(el);
-            if (usable(title) && title.length <= 120) return title;
-          }
-        }
-      }
-    }
-    const textOnly = value => value.replace(images.pattern, "").trim();
-    const text = noteRoot ? textOnly(bodyMd) :
-      turns.filter(t => t.role === "user").map(t => textOnly(t.text)).find(Boolean);
-    const firstLine = (text || "").split("\n").find(line => line.trim());
-    if (firstLine) return firstLine.trim().replace(/^#{1,6}\s+/, "").slice(0, 80);
-    const id = route.chatId || route.subItemId || route.itemParamId || route.notebookId || "current";
-    return `${noteRoot ? "Note" : "Chat"}_${id.slice(0, 8)}`;
-  }
-
-  // ===================== 图文提取 =====================
-  const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
-  const IMAGE_ELEMENTS = 'img, canvas, [style*="background-image"], [role="img"][style*="background"]';
-  // body 上也可能有 enable-mweb-header-mavatar 等功能标记。仅匹配实际头像组件。
-  const IMAGE_UI = [
-    "mat-icon", "svg", "message-actions", "response-footer", "model-thoughts", "thinking-overlay",
-    "user-avatar", "bard-avatar", "model-avatar", "profile-avatar", ".avatar", ".avatar-container",
-    ".avatar-image", ".user-avatar", ".model-avatar", ".profile-avatar", ".mavatar", '[data-test-id="avatar"]',
-    ".google-symbols", ".material-icons", ".emoji", ".file-icon", ".favicon", ".favicon-container", ".file-type-icon",
-    '[role="toolbar"]', '[role="menu"]', '[role="tooltip"]', ".buttons-container", ".response-actions",
-    ".cdk-visually-hidden", ".sr-only", ".visually-hidden", "[hidden]", "rich-textarea"
-  ].join(", ");
-
-  function imageSources(el) {
-    const urls = new Set();
-    const add = raw => {
-      if (!raw) return;
-      try {
-        const url = new URL(raw, location.href);
-        if (url.protocol === "https:" || url.protocol === "blob:" || /^data:image\//i.test(raw)) urls.add(url.href);
-      } catch (_) {}
+  function parseRoute(href = location.href) {
+    const url = new URL(href, location.href);
+    const account = url.pathname.match(/^\/u\/(\d+)(?:\/|$)/)?.[1] ||
+      (/^\d+$/.test(url.searchParams.get("authuser")) ? url.searchParams.get("authuser") : "");
+    const notebook = url.pathname.match(/\/notebook\/([\w-]+)(?:\/(?:[\w-]+\/)*([\w-]+))?\/?$/);
+    const chatId = url.pathname.match(/\/(?:app|gem\/[^/]+|chat)\/([\w-]+)\/?$/)?.[1];
+    const item = [...url.searchParams].find(([key, val]) =>
+      /^(item|note|chat|conversation|artifact|source|entry|doc)(Id|_id)?$/i.test(key) && VALID_ID.test(val));
+    return {
+      origin: url.origin,
+      gemini: url.origin === GEMINI,
+      account, prefix: account ? `/u/${account}` : "",
+      path: url.pathname, chatId: chatId?.replace(/^c_/, "") || "",
+      notebookId: notebook?.[1] || "",
+      itemId: notebook?.[2] || item?.[1] || (VALID_ID.test(url.hash.slice(1)) ? url.hash.slice(1) : "")
     };
-    const parent = el.closest("[data-original-src], [data-original-url], [data-full-src], [data-download-url], [data-full-size-url]");
-    for (const node of new Set([el, parent])) {
-      if (!node) continue;
-      for (const attr of ["data-original-src", "data-original-url", "data-full-src", "data-full-size-url", "data-download-url", "data-original"]) {
-        add(node.getAttribute(attr));
+  }
+
+  function indexKey() {
+    const account = parseRoute().account;
+    return STORE_KEYS.chatNotebookMap + (account && account !== "0" ? ":" + account : "");
+  }
+
+  function notebookAllowed(id) {
+    const ids = getConfig().targetNotebookIds;
+    return !id || !ids.length || ids.includes(id);
+  }
+
+  function folderFor(title) {
+    return title ? ["Notebook", sanitizeFileName(title)] : [];
+  }
+
+  function formatDisplayTargetPath(folderPath) {
+    return folderPath.length ? "Gemini_Sync/" + folderPath.join("/") : "Gemini_Sync（根目录）";
+  }
+
+  function usableTitle(value) {
+    const title = String(value || "").trim().split(/\r?\n/)[0].trim();
+    return GENERIC_TITLE_RE.test(title) ? "" : title;
+  }
+
+  function notebookName(id) {
+    const exact = document.querySelector(`a[href$="/notebook/${id}"]`);
+    const title = usableTitle(exact?.innerText) || usableTitle(exact?.getAttribute("aria-label"));
+    if (title) return title;
+    if (parseRoute().notebookId === id) {
+      for (const el of document.querySelectorAll('input.notebook-title, [data-test-id="notebook-title"], main h1, [role="main"] h1, h1, [role="heading"][aria-level="1"]')) {
+        if (el.closest("nav, article, user-query, model-response, chat-message, [role=dialog]")) continue;
+        const candidate = usableTitle(el.value || el.innerText);
+        if (candidate) return candidate;
       }
+      const doc = usableTitle(cleanDocTitle());
+      if (doc) return doc;
     }
+    return Object.values(getChatNotebookMap()).find(v => v?.notebookId === id)?.notebookTitle ||
+      `Notebook_${id.slice(0, 8)}`;
+  }
+
+  function currentTitle(chatId) {
+    const link = document.querySelector(`a[href$="/app/${chatId}"], a[href$="/chat/${chatId}"]`);
+    return usableTitle(link?.querySelector(".conversation-title")?.textContent || link?.innerText) ||
+      usableTitle(cleanDocTitle());
+  }
+
+  // 同址抽屉只记 ID。绝不根据预览文字或同名标题推断正文。
+  document.addEventListener("click", event => {
+    const route = parseRoute();
+    if (!route.notebookId || !(event.target instanceof Element)) return;
+    const el = event.target;
+    if (el.closest(`#${PANEL_ID}, #${MODAL_ID}, nav, [role=navigation], bard-sidenav`)) return;
     const link = el.closest("a[href]");
-    if (link && (link.hasAttribute("download") || /\.(png|jpe?g|gif|webp|avif)([?#]|$)/i.test(link.href) ||
-        /(^|\.)googleusercontent\.com$/i.test(link.hostname))) add(link.href);
-    const background = el.tagName !== "IMG" &&
-      getComputedStyle(el).backgroundImage.match(/^url\(["']?(.*?)["']?\)$/)?.[1];
-    const src = el.currentSrc || el.getAttribute("src") || background;
-    for (const candidate of [el.getAttribute("data-src"), src]) {
-      if (!candidate || !/^https:\/\/[\w.-]+\.googleusercontent\.com\//i.test(candidate)) continue;
-      // 只替换已识别的 Google 图片尺寸参数，保留原网址作回退。
-      const full = candidate.replace(/=(?:w|s)\d+(?:-[\w-]+)?(?=[?#]|$)/i, "=s0");
-      if (full !== candidate) add(full);
+    if (route.gemini && link && link.origin === location.origin && notebookAllowed(route.notebookId)) {
+      const target = parseRoute(link.href);
+      const { chatId } = target;
+      if (chatId && (target.account || "0") === (route.account || "0")) saveChatNotebookEntries([{
+        chatId, notebookId: route.notebookId, notebookTitle: notebookName(route.notebookId),
+        itemTitle: usableTitle(link.querySelector("h1,h2,h3,[role=heading]")?.innerText || link.innerText)
+      }]);
     }
-    if (el.srcset && !el.srcset.includes("data:")) {
-      const variants = el.srcset.split(",").map(part => part.trim().split(/\s+/));
-      variants.sort((a, b) => (parseFloat(b[1]) || 1) - (parseFloat(a[1]) || 1));
-      add(variants[0][0]);
+    const row = el.closest("[data-note-id], [data-source-id], [data-item-id], .source-container");
+    if (row) {
+      const id = row.dataset.noteId || row.dataset.sourceId || row.dataset.itemId ||
+        row.querySelector('[id^="source-item-more-button-"]')?.id.slice("source-item-more-button-".length);
+      state.selected = VALID_ID.test(id || "") ? { id, notebookId: route.notebookId } : null;
+    } else if (el.closest('button[aria-label*="返回"], button[aria-label*="关闭"], button[aria-label="Back"], button[aria-label="Close"]')) {
+      state.selected = null;
     }
-    add(el.getAttribute("data-src"));
-    add(src);
-    add(el.getAttribute("src"));
-    return Array.from(urls);
+  }, true);
+
+  function selectedItemId(route) {
+    if (!route.notebookId) return "";
+    if (route.itemId) return route.itemId;
+    const editor = [...document.querySelectorAll(
+      "note-editor, .note-editor, [data-test-id=note-editor], .source-viewer, source-viewer, [data-test-id=source-viewer]"
+    )].find(el => el.getClientRects().length && !el.closest('[hidden], [aria-hidden="true"]'));
+    if (!editor) return "";
+    const direct = editor.dataset.noteId || editor.dataset.sourceId || editor.querySelector("[data-note-id]")?.dataset.noteId;
+    const linkedChat = editor.querySelector('a[href^="https://gemini.google.com/"][href*="/app/"]');
+    if (!direct && linkedChat && editor.matches(".source-viewer, source-viewer, [data-test-id=source-viewer]")) {
+      const id = parseRoute(linkedChat.href).chatId;
+      if (id) return "c_" + id;
+    }
+    if (VALID_ID.test(direct || "")) return direct;
+    return state.selected?.notebookId === route.notebookId ? state.selected.id : "";
   }
 
-  function readImageUrl(url) {
-    const host = new URL(url).hostname;
-    if (/(^|\.)(googleusercontent|gstatic)\.com$/i.test(host)) {
-      return new Promise((resolve, reject) => {
-        GM_xmlhttpRequest({
-          method: "GET", url, responseType: "arraybuffer", timeout: 15000,
-          anonymous: /(^|\.)gstatic\.com$/i.test(host),
-          onload: res => res.status >= 200 && res.status < 300 && res.response
-            ? resolve(new Blob([res.response])) : reject(new Error("图片不可用")),
-          onerror: () => reject(new Error("图片请求失败")),
-          ontimeout: () => reject(new Error("图片请求超时")),
-          onabort: () => reject(new Error("图片请求取消"))
-        });
-      });
-    }
-    return fetch(url, {
-      credentials: "same-origin", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(15000)
-    }).then(res => {
-      if (!res.ok) throw new Error("图片不可用");
-      return res.blob();
-    });
+  // 每次点击创建一个客户端。会话字段只在内存中使用，绝不写入存储、日志或 GAS。
+  const RPC = Object.freeze({
+    directory: "MaZiqc", history: "hNvQHb",
+    book: "rLM1Ne", notes: "cFji9", source: "hizoJc",
+    conversations: "hPTbtc", turns: "khqZz"
+  });
+  const NOTE_OPTIONS = [2, null, [1], [1, null, null, null, null, null, null, null, null, null, [1, 3]]];
+
+  function checkActive() {
+    if (state.abortRequested) throw new Error("已中止");
+    if ((parseRoute().account || "0") !== state.account) throw new Error("账号已切换，请重新保存。");
   }
 
-  function renderedImage(el) {
-    return new Promise((resolve, reject) => {
-      let canvas = el;
-      if (el.tagName === "IMG") {
-        if (!el.naturalWidth || !el.naturalHeight || el.naturalWidth * el.naturalHeight > 32000000) {
-          return reject(new Error("无可用预览"));
+  function parseSession(text) {
+    const field = name => {
+      const match = text.match(new RegExp('"' + name + '"\\s*:\\s*("(?:[^"\\\\]|\\\\.)*")'));
+      if (!match) return "";
+      try { return JSON.parse(match[1]); } catch { return ""; }
+    };
+    const at = field("SNlM0e");
+    return at ? { at, sid: field("FdrFJe"), bl: field("cfb2h") } : null;
+  }
+
+  function readRpcResult(text, method) {
+    const invalid = () => new Error(`${method} 未返回可识别的数据，请刷新页面检查登录状态或接口版本。`);
+    // batchexecute 使用 XSSI 前缀和按字节计数的帧，中文字符不能按字节数切 JS 字符串。
+    for (const line of text.replace(/^\uFEFF?\s*\)\]\}'/, "").split(/\r?\n/)) {
+      if (!line.trim().startsWith("[")) continue;
+      let frame;
+      try { frame = JSON.parse(line); } catch { throw invalid(); }
+      if (!Array.isArray(frame)) throw invalid();
+      for (const row of frame) {
+        if (row?.[1] !== method) continue;
+        if (row[0] === "er" || (row[0] === "wrb.fr" && typeof row[2] !== "string")) throw invalid();
+        if (row[0] === "wrb.fr") {
+          try { return JSON.parse(row[2]); } catch { throw invalid(); }
         }
-        canvas = document.createElement("canvas");
-        canvas.width = el.naturalWidth;
-        canvas.height = el.naturalHeight;
-        canvas.getContext("2d").drawImage(el, 0, 0);
       }
-      canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error("预览不可读")), "image/png");
+    }
+    throw invalid();
+  }
+
+  // 只读请求可随时取消，GAS 写操作必须等到服务端确认。
+  function readWithManager(options) {
+    checkActive();
+    const signal = state.controller.signal;
+    return new Promise((resolve, reject) => {
+      let request;
+      const cleanup = () => signal.removeEventListener("abort", cancel);
+      function fail(reason) {
+        cleanup();
+        reject(new Error(reason));
+      }
+      function cancel() {
+        request?.abort?.();
+        fail("已中止");
+      }
+      signal.addEventListener("abort", cancel, { once: true });
+      request = GM_xmlhttpRequest({
+        ...options,
+        onload: response => { cleanup(); resolve(response); },
+        onerror: () => fail("读取失败，请检查网络和油猴的站点访问权限。"),
+        ontimeout: () => fail("读取超时"),
+        onabort: () => fail("已中止")
+      });
     });
+  }
+
+  // Notebook 页面只为 type 18 来源访问 Gemini。目标固定，不转发另一站点的会话字段。
+  async function requestGemini(url, body) {
+    if (url.origin !== GEMINI) throw new Error("跨站请求地址无效");
+    const response = await readWithManager({
+      method: body ? "POST" : "GET", url: url.href, data: body,
+      headers: body ? formHeaders() : {}, timeout: 30000, anonymous: false
+    });
+    if (response.finalUrl && !response.finalUrl.startsWith(GEMINI + "/"))
+      throw new Error("请先在同一账号下登录 Gemini。");
+    return { status: response.status, text: response.responseText };
+  }
+
+  function formHeaders() {
+    return { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8", "X-Same-Domain": "1" };
+  }
+
+  async function readGoogle(url, body) {
+    checkActive();
+    const signal = state.controller.signal;
+    if (url.origin !== location.origin) return requestGemini(url, body);
+    try {
+      const response = await fetch(url.href, {
+        method: body ? "POST" : "GET", credentials: "same-origin", redirect: "error",
+        signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
+        ...body && { body, headers: formHeaders() }
+      });
+      return { status: response.status, text: await response.text() };
+    } catch {
+      checkActive();
+      throw new Error("读取 Google 接口失败，请检查登录状态及网络。");
+    }
+  }
+
+  function createReader(route) {
+    const sessions = new Map();
+    let sequence = Math.floor(Math.random() * 90000) + 10000;
+    async function loadSession(origin) {
+      if (origin === location.origin) {
+        for (const script of document.scripts) {
+          if (script.src || !script.textContent.includes("SNlM0e")) continue;
+          const local = parseSession(script.textContent);
+          if (local) return local;
+        }
+      }
+      const url = new URL(origin === GEMINI ? route.prefix + "/app" : route.path, origin);
+      if (route.account) url.searchParams.set("authuser", route.account);
+      const res = await readGoogle(url);
+      const session = res.status === 200 && parseSession(res.text);
+      if (!session) throw new Error(`未找到 ${url.host} 的登录会话，请用同一 Google 账号打开并刷新页面。`);
+      return session;
+    }
+
+    return async function rpc(method, args, path) {
+      checkActive();
+      const gemini = method === RPC.directory || method === RPC.history;
+      const origin = gemini ? GEMINI : route.origin;
+      if (!gemini && !/^https:\/\/notebook(?:lm)?\.google\.com$/.test(origin)) {
+        throw new Error("请从 Notebook 页面读取笔记。");
+      }
+      if (!sessions.has(origin)) sessions.set(origin, loadSession(origin));
+      const auth = await sessions.get(origin);
+      const app = gemini ? "BardChatUi" : "LabsTailwindUi";
+      const url = new URL(`${route.prefix}/_/${app}/data/batchexecute`, origin);
+      const body = new URLSearchParams({
+        "f.req": JSON.stringify([[[method, JSON.stringify(args), null, "generic"]]]),
+        at: auth.at
+      }).toString();
+      const params = url.searchParams;
+      params.set("rpcids", method);
+      params.set("source-path", route.prefix + path);
+      if (auth.bl) params.set("bl", auth.bl);
+      if (auth.sid) params.set("f.sid", auth.sid);
+      if (route.account) params.set("authuser", route.account);
+      params.set("hl", document.documentElement.lang || "zh-CN");
+      params.set("rt", "c");
+      for (let attempt = 0; attempt < 3; attempt++) {
+        params.set("_reqid", String(sequence += 100000));
+        const res = await readGoogle(url, body);
+        checkActive();
+        if (res.status === 200) return readRpcResult(res.text, method);
+        if (![429, 500, 502, 503, 504].includes(res.status) || attempt === 2) {
+          throw new Error(`${method} 读取失败（HTTP ${res.status}），请检查账号、权限或稍后重试。`);
+        }
+        await sleep(700 * 2 ** attempt);
+      }
+    };
+  }
+
+  async function readPages(load, label) {
+    const tokens = new Set();
+    const rows = [];
+    let cursor = null;
+    for (;;) {
+      checkActive();
+      const { entries, next } = await load(cursor);
+      if (!Array.isArray(entries)) throw new Error(`${label}列表格式异常，已停止保存。`);
+      rows.push(...entries);
+      if (next == null || next === "") return rows;
+      const key = JSON.stringify(next);
+      if (!entries.length || tokens.has(key) || tokens.size >= 999) {
+        throw new Error(`${label}分页异常，不能确认内容完整，已停止保存。`);
+      }
+      tokens.add(key);
+      cursor = next;
+    }
+  }
+
+  async function geminiDirectory(rpc, notebookId) {
+    const scope = "notebooks/" + notebookId;
+    const rows = await readPages(async token => {
+      const result = await rpc(RPC.directory, [token ? 100 : 10, token, [null, null, 1, scope, 1]],
+        "/notebook/" + notebookId);
+      if (!Array.isArray(result) || result.length < 3) throw new Error("Gemini 目录响应异常。");
+      return { entries: result[2] ?? [], next: result[1] };
+    }, "Gemini 目录");
+    const entries = new Map();
+    for (const row of rows) {
+      // 同一接口也能返回账号最近对话。必须逐条校验归属，不能只信请求的过滤条件。
+      if (!Array.isArray(row) || !CHAT_ID.test(row[0]) || row[7] !== scope) {
+        throw new Error("目录中有无法确认归属的对话，已停止保存。");
+      }
+      const chatId = row[0].slice(2);
+      if (!entries.has(chatId)) entries.set(chatId, { kind: "chat", chatId, title: usableTitle(row[1]) });
+    }
+    return [...entries.values()];
+  }
+
+  // 图片只接受服务端附件字段中的 Google 图片地址，不按正文任意 URL 发起请求。
+  function imageUrls(candidates) {
+    const urls = new Set();
+    for (const candidate of candidates) {
+      if (typeof candidate !== "string") continue;
+      let url;
+      try { url = new URL(candidate); } catch { continue; }
+      if (url.protocol !== "https:" || url.username || url.password || url.port ||
+          !/(^|\.)(googleusercontent|gstatic)\.com$/i.test(url.hostname)) continue;
+      if (url.hostname.endsWith(".googleusercontent.com")) {
+        const full = new URL(url.href);
+        full.pathname = full.pathname.replace(/=(?:w|s)\d+(?:-[\w-]+)?$/i, "=s0");
+        if (full.pathname === url.pathname && /^\/(?:gg|gg-dl)\//.test(full.pathname) && !full.pathname.includes("=")) {
+          full.pathname += "=s0";
+        }
+        urls.add(full.href);
+      }
+      urls.add(url.href);
+    }
+    return [...urls];
+  }
+
+  function createImageCollector() {
+    const refs = new Map();
+    const prefix = "\uE000" + crypto.randomUUID() + ":";
+    const pattern = new RegExp(prefix + "\\d+\uE001", "g");
+    function mark(candidates, label = "图片", kind = "attachment") {
+      const marker = prefix + refs.size + "\uE001";
+      const alt = (typeof label === "string" && !/^(?:blob:|data:|https?:)/i.test(label) ? label : "图片")
+        .replace(/\s+/g, " ").trim().slice(0, 160).replace(/[\\[\]|]/g, "\\$&") || "图片";
+      refs.set(marker, { urls: imageUrls(candidates), alt, kind });
+      return marker;
+    }
+    return { refs, pattern, mark };
+  }
+
+  async function readImageUrl(url) {
+    const response = await readWithManager({
+      method: "GET", url, responseType: "arraybuffer", timeout: 15000,
+      anonymous: /(^|\.)gstatic\.com$/i.test(new URL(url).hostname)
+    });
+    if (response.status < 200 || response.status >= 300 || !response.response)
+      throw new Error("图片不可用");
+    return new Blob([response.response]);
   }
 
   async function imageBytes(blob) {
@@ -1042,1302 +736,309 @@
   async function downloadImage(ref) {
     for (const url of ref.urls) {
       if (state.abortRequested) return null;
-      try {
-        const blob = url === ref.blobUrl ? await ref.snapshot : await readImageUrl(url);
-        return await imageBytes(blob);
-      } catch (_) {}
-    }
-    try {
-      if (ref.el.tagName === "CANVAS") return await imageBytes(await ref.snapshot);
-      // 虚拟滚动可能已把同一个 img 复用于另一条消息。
-      if (ref.el.tagName !== "IMG" || !ref.urls.includes(ref.el.currentSrc || ref.el.src)) return null;
-      return await imageBytes(await renderedImage(ref.el));
-    } catch (_) {
-      return null;
-    }
-  }
-
-  // 每篇笔记使用独立的占位符。滚动快照复用标识，最后只处理合并后仍在正文中的图片。
-  function createImageCollector() {
-    const refs = new Map();
-    const keys = new Map();
-    const canvases = new WeakMap();
-    const prefix = "\uE000" + crypto.randomUUID() + ":";
-    const pattern = new RegExp(prefix + "\\d+\uE001", "g");
-    function mark(el) {
-      if (el.closest(IMAGE_UI) || (!el.matches("img, canvas") && el.querySelector("img, canvas"))) return "";
-      const style = getComputedStyle(el);
-      if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0" || !el.getClientRects().length) return "";
-      const rect = el.getBoundingClientRect();
-      if (rect.width && rect.height && rect.width <= 32 && rect.height <= 32 &&
-          !(el.naturalWidth > 32 || el.naturalHeight > 32) &&
-          !el.closest(".file-preview-container, generated-image, [data-test-id*='image'], [data-test-id='uploaded-img']")) return "";
-      const urls = imageSources(el);
-      const canvas = el.tagName === "CANVAS";
-      if (!urls.length && !canvas && el.tagName !== "IMG") return "";
-      const label = el.getAttribute("alt") || el.getAttribute("aria-label");
-      const alt = (label && !/^(?:blob:|data:|https?:)/i.test(label) ? label : "图片")
-        .replace(/\s+/g, " ").trim().slice(0, 160).replace(/[\\[\]|]/g, "\\$&");
-      const key = JSON.stringify([urls, alt]);
-      const existing = canvas ? canvases.get(el) : keys.get(key);
-      if (existing) return existing;
-      const marker = prefix + refs.size + "\uE001";
-      const blobUrl = urls.find(url => url.startsWith("blob:"));
-      // 虚拟列表回收节点后 blob: 地址可能立即失效。
-      const snapshot = canvas ? renderedImage(el) : blobUrl ? readImageUrl(blobUrl) : null;
-      refs.set(marker, { el, alt, urls, blobUrl, snapshot: snapshot?.catch(() => null) });
-      if (canvas) canvases.set(el, marker);
-      else keys.set(key, marker);
-      return marker;
-    }
-    function onlyImages(root) {
-      return Array.from(root.querySelectorAll(IMAGE_ELEMENTS), mark).filter(Boolean).join("\n");
-    }
-    return { mark, onlyImages, refs, prefix, pattern };
-  }
-
-  // ===================== HTML 转干净 Markdown 与纯文本提取 =====================
-  const SKIP_TAGS = new Set([
-    "SCRIPT",
-    "STYLE",
-    "NOSCRIPT",
-    "SVG",
-    "MAT-ICON",
-    "BUTTON",
-    "INPUT",
-    "TEXTAREA",
-    "RICH-TEXTAREA",
-    "MESSAGE-ACTIONS",
-    "RESPONSE-FOOTER",
-    "TTS-CONTROL",
-    "FEEDBACK-BUTTONS"
-  ]);
-
-  const SR_LABEL_LINE_RE = /^(you said|gemini said|你说|gemini\s*说)\s*[:：]?$/i;
-  const QUERY_BODY_SELECTOR = '.query-text, .query-text-line, .user-query-text, [data-test-id="user-query-content"], [data-message-text]';
-
-  function shouldSkipNode(el, userText = false) {
-    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
-    if (el.id === PANEL_ID || el.id === MODAL_ID) return true;
-    if (SKIP_TAGS.has(el.tagName.toUpperCase()) &&
-        !(userText && el.tagName === "BUTTON" && el.querySelector(QUERY_BODY_SELECTOR))) return true;
-
-    const tagLower = el.tagName.toLowerCase();
-    if (!INCLUDE_THINKING && (tagLower === "model-thoughts" || tagLower.includes("thought"))) {
-      return true;
-    }
-
-    // aria-hidden 也可能用于屏幕可见的折叠提问；仍过滤图标、操作区和 CSS 隐藏节点。
-    if (el.getAttribute("aria-hidden") === "true" &&
-        !(userText && (el.closest(QUERY_BODY_SELECTOR) || el.querySelector(QUERY_BODY_SELECTOR)))) return true;
-    const role = (el.getAttribute("role") || "").toLowerCase();
-    // 注意：不能一刀切跳过 role="button"，Gemini 的可折叠用户提问气泡和回复内可点击芯片/引用常带 role="button"
-    if (role === "toolbar" || role === "menu" || role === "tooltip") {
-      return true;
-    }
-
-    const cls = typeof el.className === "string" ? el.className : "";
-    if (
-      /\b(material-icons|google-symbols|mat-icon|visually-hidden|cdk-visually-hidden|sr-only|code-block-decoration|buttons-container|response-actions|message-actions|edit-button|copy-button|expand-button)\b/i.test(
-        cls
-      )
-    ) {
-      return true;
-    }
-
-    const style = window.getComputedStyle(el);
-    if (style.display === "none" || style.visibility === "hidden") return true;
-
-    return false;
-  }
-
-  function extractMathMarkdown(node) {
-    if (!node || node.nodeType !== Node.ELEMENT_NODE) return null;
-    const tag = node.tagName.toLowerCase();
-    const cls = typeof node.className === "string" ? node.className : "";
-    const dataMath = node.getAttribute("data-math");
-    const isMathEl =
-      dataMath !== null ||
-      tag === "math-inline" ||
-      tag === "math-block" ||
-      /\b(math-inline|math-block|katex|katex-display)\b/.test(cls);
-    if (!isMathEl) return null;
-
-    let latex = (dataMath || "").trim();
-    if (!latex && node.querySelector) {
-      const ann = node.querySelector('annotation[encoding="application/x-tex"], annotation');
-      if (ann) latex = (ann.textContent || "").trim();
-    }
-    if (!latex) return null;
-
-    const isBlock =
-      tag === "math-block" ||
-      /\b(math-block|katex-display)\b/.test(cls) ||
-      window.getComputedStyle(node).display === "block";
-    return isBlock ? `\n\n$$\n${latex}\n$$\n\n` : `$${latex}$`;
-  }
-
-  function extractFilteredText(node, images) {
-    if (!node) return "";
-    if (node.nodeType === Node.TEXT_NODE) {
-      return (node.nodeValue || "").replace(/\u00A0/g, " ");
-    }
-    if (node.nodeType !== Node.ELEMENT_NODE) return "";
-
-    const mathMd = extractMathMarkdown(node);
-    if (mathMd !== null) return mathMd;
-
-    if (images && node.matches("img, canvas")) return images.mark(node);
-    const background = images && node.matches(IMAGE_ELEMENTS) ? images.mark(node) : "";
-    if (images && node.matches(".file-preview-container, button, [role='button']") &&
-        !node.matches("user-query, user-query-content, .query-content, .user-query-bubble-with-background") &&
-        !node.matches(QUERY_BODY_SELECTOR) && !node.querySelector(QUERY_BODY_SELECTOR)) {
-      const pictures = background + images.onlyImages(node);
-      return pictures ? "\n" + pictures + "\n" : "";
-    }
-    if (shouldSkipNode(node, true)) return "";
-    if (node.getAttribute("contenteditable") === "true") return "";
-    if (node.matches("prompt-copy-button, prompt-edit-button, .file-preview-container, time, [role='tooltip']")) return "";
-    if (node.matches('[role="button"]') && !node.closest(QUERY_BODY_SELECTOR) &&
-        !node.querySelector(QUERY_BODY_SELECTOR) && !node.matches("user-query, user-query-content, .query-content, .user-query-bubble-with-background")) return "";
-
-    const tag = node.tagName;
-    if (tag === "BR") return "\n";
-    if (tag === "PRE") {
-      const code = (node.textContent || "").replace(/\r\n/g, "\n").replace(/\n+$/, "");
-      return code ? `\n\n\`\`\`\n${code}\n\`\`\`\n\n` : "";
-    }
-
-    let inner = background;
-    const children =
-      node.childNodes && node.childNodes.length > 0
-        ? node.childNodes
-        : node.shadowRoot
-          ? node.shadowRoot.childNodes
-          : [];
-    for (const child of children) {
-      inner += extractFilteredText(child, images);
-    }
-
-    const trimmed = inner.trim();
-    if (!trimmed) return "";
-
-    if (node.matches('h1, h2, h3, h4, h5, h6, [role="heading"]') &&
-        !node.closest(QUERY_BODY_SELECTOR) && SR_LABEL_LINE_RE.test(trimmed)) {
-      return "";
-    }
-
-    const display = window.getComputedStyle(node).display;
-    if (
-      tag === "P" ||
-      node.matches(QUERY_BODY_SELECTOR) ||
-      tag === "DIV" ||
-      tag === "LI" ||
-      display === "block" ||
-      display === "flex" ||
-      display === "grid" ||
-      display === "list-item"
-    ) {
-      return `\n${inner}\n`;
-    }
-    return inner;
-  }
-
-  function extractCodeBlockMarkdown(el) {
-    const langEl = el.querySelector(
-      ".code-block-decoration span, [class*='language-label'], .code-header span"
-    );
-    let lang = (langEl ? langEl.textContent : "").trim().toLowerCase();
-    if (!/^[a-z0-9_+#.-]{1,20}$/.test(lang)) lang = "";
-
-    const codeEl = el.querySelector("pre code") || el.querySelector("pre") || el;
-    if (!lang && codeEl.className) {
-      const m = String(codeEl.className).match(/language-([a-z0-9_+#.-]+)/i);
-      if (m) lang = m[1].toLowerCase();
-    }
-    const rawCode = (codeEl.textContent || "").replace(/\r\n/g, "\n").replace(/\n+$/, "");
-    return `\n\n\`\`\`${lang}\n${rawCode}\n\`\`\`\n\n`;
-  }
-
-  function tableToMarkdown(tableEl, images) {
-    const rows = Array.from(tableEl.querySelectorAll("tr"))
-      .map((tr) =>
-        Array.from(tr.children)
-          .filter((cell) => cell.tagName === "TH" || cell.tagName === "TD")
-          .map((cell) =>
-            domToMarkdown(cell, 0, images)
-              .replace(/\n+/g, " ")
-              .replace(/\|/g, "\\|")
-              .trim()
-          )
-      )
-      .filter((r) => r.length > 0);
-
-    if (rows.length === 0) return "";
-    const colCount = Math.max(...rows.map((r) => r.length));
-    const padRow = (r) => {
-      const copy = r.slice();
-      while (copy.length < colCount) copy.push("");
-      return `| ${copy.join(" | ")} |`;
-    };
-    const header = padRow(rows[0]);
-    const sep = `| ${Array(colCount).fill("---").join(" | ")} |`;
-    const body = rows.slice(1).map(padRow);
-    return `\n\n${[header, sep, ...body].join("\n")}\n\n`;
-  }
-
-  function domToMarkdown(node, listDepth = 0, images) {
-    if (!node) return "";
-    if (node.nodeType === Node.TEXT_NODE) {
-      return (node.nodeValue || "").replace(/\u00A0/g, " ");
-    }
-    if (node.nodeType !== Node.ELEMENT_NODE) return "";
-
-    const mathMd = extractMathMarkdown(node);
-    if (mathMd !== null) return mathMd;
-
-    if (images && node.matches("img, canvas")) return images.mark(node);
-    const background = images && node.matches(IMAGE_ELEMENTS) ? images.mark(node) : "";
-    if (images && node.tagName === "BUTTON") return background + images.onlyImages(node);
-    if (shouldSkipNode(node)) return "";
-
-    const tag = node.tagName;
-
-    if (
-      tag === "CODE-BLOCK" ||
-      (node.classList && node.classList.contains("code-block") && node.querySelector("pre"))
-    ) {
-      return extractCodeBlockMarkdown(node);
-    }
-    if (tag === "PRE") {
-      return extractCodeBlockMarkdown(node);
-    }
-    if (tag === "CODE") {
-      const code = (node.textContent || "").trim();
-      return code ? `\`${code.replace(/`/g, "\\`")}\`` : "";
-    }
-    if (tag === "TABLE") {
-      return tableToMarkdown(node, images);
-    }
-    if (tag === "BR") return "\n";
-    if (tag === "HR") return "\n\n---\n\n";
-
-    if (/^H[1-6]$/.test(tag)) {
-      const level = Number(tag[1]);
-      const text = childrenToMarkdown(node, listDepth, images).replace(/\s+/g, " ").trim();
-      return text ? `\n\n${"#".repeat(Math.min(6, level + 1))} ${text}\n\n` : "";
-    }
-
-    if (tag === "STRONG" || tag === "B") {
-      const text = childrenToMarkdown(node, listDepth, images).trim();
-      return text ? `**${text}**` : "";
-    }
-    if (tag === "EM" || tag === "I") {
-      const text = childrenToMarkdown(node, listDepth, images).trim();
-      return text ? `*${text}*` : "";
-    }
-    if (tag === "A") {
-      const text = childrenToMarkdown(node, listDepth, images).trim();
-      const href = node.getAttribute("href");
-      if (images && text.includes(images.prefix)) return text;
-      if (!text) return "";
-      if (!href || href.startsWith("javascript:") || href.startsWith("#")) return text;
-      try {
-        const absHref = new URL(href, location.origin).href;
-        return `[${text}](${absHref})`;
-      } catch (_) {
-        return text;
-      }
-    }
-    if (tag === "BLOCKQUOTE") {
-      const text = childrenToMarkdown(node, listDepth, images).trim();
-      if (!text) return "";
-      return (
-        "\n\n" +
-        text
-          .split("\n")
-          .map((line) => `> ${line}`)
-          .join("\n") +
-        "\n\n"
-      );
-    }
-    if (tag === "UL" || tag === "OL") {
-      const items = Array.from(node.children).filter((c) => c.tagName === "LI");
-      if (items.length === 0) {
-        return childrenToMarkdown(node, listDepth, images);
-      }
-      const indent = "  ".repeat(listDepth);
-      const lines = items
-        .map((li, idx) => {
-          const content = childrenToMarkdown(li, listDepth + 1, images).trim();
-          if (!content) return "";
-          const bullet = tag === "OL" ? `${idx + 1}. ` : "- ";
-          const formatted = content.replace(/\n/g, `\n${indent}  `);
-          return `${indent}${bullet}${formatted}`;
-        })
-        .filter(Boolean);
-      return lines.length ? `\n${lines.join("\n")}\n` : "";
-    }
-    if (tag === "P") {
-      const text = childrenToMarkdown(node, listDepth, images).trim();
-      return text ? `\n\n${text}\n\n` : "";
-    }
-
-    const inner = background + childrenToMarkdown(node, listDepth, images);
-    const display = window.getComputedStyle(node).display;
-    if (display === "block" || display === "flex" || display === "grid") {
-      return inner.trim() ? `\n${inner}\n` : "";
-    }
-    return inner;
-  }
-
-  function childrenToMarkdown(el, listDepth, images) {
-    let out = "";
-    const children =
-      el.childNodes && el.childNodes.length > 0
-        ? el.childNodes
-        : el.shadowRoot
-          ? el.shadowRoot.childNodes
-          : [];
-    for (const child of children) {
-      out += domToMarkdown(child, listDepth, images);
-    }
-    return out;
-  }
-
-  function normalizeMarkdown(md) {
-    return (md || "")
-      .replace(/\r\n/g, "\n")
-      .replace(/[ \t]+\n/g, "\n")
-      .replace(/\n{3,}/g, "\n\n")
-      .trim();
-  }
-
-  // ===================== 对话轮次提取与滚动加载 =====================
-  function sortByDocumentOrder(elements) {
-    return elements.slice().sort((a, b) => {
-      if (a === b) return 0;
-      const pos = a.compareDocumentPosition(b);
-      if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
-      if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
-      return 0;
-    });
-  }
-
-  function findConversationTurnElements(root = getMainContainer()) {
-    if (!root) return [];
-
-    // 优先收集原子级（单方发言）节点，避免把“用户+AI问答对”外层容器当成一条消息
-    const atomicSelector = [
-      "user-query",
-      "user-query-content",
-      "model-response",
-      '[data-test-id="user-query"]',
-      '[data-test-id="model-response"]',
-      '[data-testid="user-query"]',
-      '[data-testid="model-response"]',
-      ".from-user-container",
-      ".to-user-container",
-      '[data-message-author-role="user"]',
-      '[data-message-author-role="model"]',
-      '[data-message-author-role="assistant"]',
-      '[data-sender="user"]',
-      '[data-sender="model"]',
-      '[data-sender="assistant"]',
-      '[class*="user-message"]',
-      '[class*="model-message"]'
-    ].join(", ");
-
-    const atomicNodes = Array.from(root.querySelectorAll(atomicSelector)).filter((el) => {
-      if (el.closest(`#${PANEL_ID}, #${MODAL_ID}`)) return false;
-      if (isElementVisible(el)) return true;
-      // display:contents 的自定义标签没有自身矩形，改检查正文是否实际渲染。
-      return !isVisuallyHidden(el) &&
-        Array.from(el.querySelectorAll(QUERY_BODY_SELECTOR + ", message-content")).some(isElementVisible);
-    });
-
-    const genericChatMessages = Array.from(root.querySelectorAll("chat-message")).filter(
-      (el) =>
-        isElementVisible(el) &&
-        !el.closest(`#${PANEL_ID}, #${MODAL_ID}`) &&
-        !atomicNodes.some((child) => child !== el && el.contains(child))
-    );
-
-    const combined = dedupeNestedElements([...atomicNodes, ...genericChatMessages]);
-    return sortByDocumentOrder(combined);
-  }
-
-  function detectTurnRole(el) {
-    const tag = el.tagName.toLowerCase();
-    const authorAttr = (
-      el.getAttribute("data-message-author-role") ||
-      el.getAttribute("data-sender") ||
-      ""
-    ).toLowerCase();
-    const cls = typeof el.className === "string" ? el.className.toLowerCase() : "";
-    const testId = (
-      el.getAttribute("data-test-id") ||
-      el.getAttribute("data-testid") ||
-      ""
-    ).toLowerCase();
-    const selfSig = `${tag} ${cls} ${testId}`;
-
-    if (
-      tag === "user-query" ||
-      authorAttr === "user" ||
-      authorAttr === "human" ||
-      /\b(from-user|from-user-container|user-query|user-message|human-message)\b/.test(selfSig)
-    ) {
-      return "user";
-    }
-
-    if (
-      tag === "model-response" ||
-      authorAttr === "model" ||
-      authorAttr === "assistant" ||
-      /\b(to-user|to-user-container|model-response|model-message|assistant-message)\b/.test(selfSig)
-    ) {
-      return "assistant";
-    }
-
-    // 仅当后代明确只含单一角色标记时再参考后代，防止问答组合容器被误判
-    const hasUserChild = Boolean(
-      el.querySelector &&
-        el.querySelector(
-          "user-query, .from-user-container, [data-sender='user'], [data-message-author-role='user']"
-        )
-    );
-    const hasModelChild = Boolean(
-      el.querySelector &&
-        el.querySelector(
-          "model-response, .to-user-container, [data-sender='model'], [data-sender='assistant'], [data-message-author-role='model'], [data-message-author-role='assistant']"
-        )
-    );
-    if (hasUserChild && !hasModelChild) return "user";
-    if (hasModelChild && !hasUserChild) return "assistant";
-
-    return "unknown";
-  }
-
-  function extractUserText(el, images) {
-    // 首行可能是裸文本、普通段落，只有后续行带 .query-text-line。
-    // 按 DOM 顺序遍历整条提问一次，避免漏掉兄弟节点或重复拼接嵌套容器。
-    let text = normalizeMarkdown(extractFilteredText(el, images));
-    // Gemini 同时提供可见的 aria-hidden 提问和完整的读屏标题。只在正文为空时使用后者。
-    const plain = images ? text.replace(images.pattern, "").trim() : text;
-    if (!plain) {
-      const label = el.querySelector(".screen-reader-user-query-label");
-      const fallback = label?.textContent?.trim().replace(/^(?:你说|you said)(?:\s*[:：]\s*|\s+|$)/i, "");
-      if (fallback) text = normalizeMarkdown([text, fallback].filter(Boolean).join("\n\n"));
-    }
-    return text;
-  }
-
-  function extractAssistantMarkdown(el, images) {
-    const selectorTiers = [
-      ["message-content"],
-      [".model-response-text", ".markdown-main-panel"],
-      [".message-text-content", ".markdown"]
-    ];
-
-    for (const tier of selectorTiers) {
-      const matched = dedupeNestedElements(
-        Array.from(el.querySelectorAll(tier.join(", "))).filter(
-          (node) => isElementVisible(node) && !shouldSkipNode(node)
-        )
-      );
-      if (matched.length > 0) {
-        // Gemini 生成图也会放在两个 message-content 之间，按实际位置插回正文。
-        const outside = images ? Array.from(el.querySelectorAll(IMAGE_ELEMENTS)).filter(
-          node => !matched.some(root => root.contains(node) || node.contains(root))
-        ) : [];
-        const parts = sortByDocumentOrder([...matched, ...outside])
-          .map(node => matched.includes(node) ? normalizeMarkdown(domToMarkdown(node, 0, images)) : images.mark(node))
-          .filter(Boolean);
-        if (parts.length > 0) {
-          return parts.join("\n\n");
-        }
-      }
-    }
-
-    return normalizeMarkdown(domToMarkdown(el, 0, images));
-  }
-
-  function getTurnStableId(el) {
-    const ownId =
-      el.getAttribute("data-turn-id") ||
-      el.getAttribute("data-message-id") ||
-      el.getAttribute("data-index") ||
-      el.id;
-    if (ownId) return ownId;
-    const container = el.closest(".conversation-container, [data-turn-id], [data-message-id]");
-    if (container) {
-      const cid =
-        container.getAttribute("data-turn-id") ||
-        container.getAttribute("data-message-id") ||
-        container.id;
-      if (cid) return `${cid}::${detectTurnRole(el)}`;
+      try { return await imageBytes(await readImageUrl(url)); } catch { /* 尝试预览地址 */ }
     }
     return null;
   }
 
-  function parseTurnElement(el, images) {
-    const role = detectTurnRole(el);
-    const stableId = getTurnStableId(el);
-    const text = role === "user" ? extractUserText(el, images) : extractAssistantMarkdown(el, images);
-    return {
-      role: role === "unknown" ? "assistant" : role,
-      rawRole: role,
-      stableId,
-      text
-    };
+  // 同一份 rich content 可能使用稀疏的数字字段，字段号比数组下标大 1。
+  function richField(candidate, index) {
+    const rich = candidate[12];
+    if (!Array.isArray(rich)) return null;
+    const sparse = rich.at(-1);
+    if (sparse && !Array.isArray(sparse) && typeof sparse === "object" && sparse[index + 1] != null)
+      return sparse[index + 1];
+    return Array.isArray(rich[index]) ? rich[index] : null;
   }
 
-  function turnEquals(a, b) {
-    if (!a || !b || a.role !== b.role) return false;
-    if (a.stableId && b.stableId) return a.stableId === b.stableId;
-    return a.text === b.text;
+  function uploadedPictures(prompt, images) {
+    // [3] 仅包含本轮的新附件。[4] 是累积上下文，逐轮使用会把旧图复制到每一轮。
+    const files = prompt?.[4]?.[0]?.[3] ?? [];
+    if (!Array.isArray(files)) throw new Error("上传附件的格式发生变化。");
+    return files.filter(file => /^image\//i.test(file?.[11] || "") || (!file?.[11] && file?.[1] === 1))
+      .map(file => images.mark([file[3]], "所上传图片的预览图", "upload"));
   }
 
-  // 有序重叠合并：既保留真实重复提问（如多次输入“继续”），也兼容虚拟列表节点复用
-  function mergeTurnSnapshots(accumulated, snapshot) {
-    if (!snapshot || snapshot.length === 0) return accumulated;
-    if (accumulated.length === 0) return snapshot.slice();
-
-    // 较早的记录可能在开始向下滚动后才插入顶部，不能把整份新快照再追加一遍。
-    if (snapshot.length > accumulated.length) {
-      const offset = snapshot.length - accumulated.length;
-      if (accumulated.every((turn, i) => turnEquals(turn, snapshot[offset + i]))) {
-        return snapshot.slice();
-      }
-    }
-
-    const maxOverlap = Math.min(accumulated.length, snapshot.length);
-    for (let overlap = maxOverlap; overlap >= 1; overlap--) {
-      let matched = true;
-      for (let k = 0; k < overlap; k++) {
-        if (!turnEquals(accumulated[accumulated.length - overlap + k], snapshot[k])) {
-          matched = false;
-          break;
-        }
-      }
-      if (matched) {
-        return accumulated.concat(snapshot.slice(overlap));
-      }
-    }
-
-    // 如果整个快照已经包含在 accumulated 末尾窗口内（滚动未越过新消息），则不重复追加
-    if (snapshot.length <= accumulated.length) {
-      const tailStart = Math.max(0, accumulated.length - snapshot.length - 4);
-      for (let start = accumulated.length - snapshot.length; start >= tailStart; start--) {
-        let allMatch = true;
-        for (let k = 0; k < snapshot.length; k++) {
-          if (!turnEquals(accumulated[start + k], snapshot[k])) {
-            allMatch = false;
-            break;
-          }
-        }
-        if (allMatch) return accumulated;
-      }
-    }
-
-    return accumulated.concat(snapshot);
+  function attribute(tag, name) {
+    const raw = tag.match(new RegExp('(?:^|\\s)' + name + '\\s*=\\s*(?:"([^"]*)"|\\x27([^\\x27]*)\\x27)', 'i'));
+    return (raw?.[1] || raw?.[2] || "").replace(/&(amp|quot|lt|gt|#39);/g,
+      (_, key) => ({ amp: "&", quot: '"', lt: "<", gt: ">", "#39": "'" })[key]);
   }
 
-  function findScrollContainer(sampleEl) {
-    let cur = sampleEl ? sampleEl.parentElement : getMainContainer();
-    while (cur && cur !== document.body && cur !== document.documentElement) {
-      const style = window.getComputedStyle(cur);
-      const scrollable =
-        (style.overflowY === "auto" ||
-          style.overflowY === "scroll" ||
-          style.overflowY === "overlay") &&
-        cur.scrollHeight > cur.clientHeight + 20;
-      if (scrollable) return cur;
-      cur = cur.parentElement;
-    }
-    return document.scrollingElement || document.documentElement;
-  }
-
-  async function scrollAndCollectTurns(root, images) {
-    const parse = el => parseTurnElement(el, images);
-    let turnEls = findConversationTurnElements(root);
-    if (turnEls.length === 0) return [];
-
-    const scroller = findScrollContainer(turnEls[0]);
-    const origScrollTop = scroller.scrollTop;
-    const clientH = scroller.clientHeight || 600;
-    const hasVerticalOverflow = scroller.scrollHeight > clientH + 80 || origScrollTop > 10;
-
-    // 阶段 1：仅当存在溢出或不在顶部时才向上滚到顶触发早期历史懒加载（短对话跳过无谓等待）
-    if (hasVerticalOverflow) {
-      let stableRounds = 0;
-      for (let i = 0; i < 20 && !state.abortRequested; i++) {
-        const prevHeight = scroller.scrollHeight;
-        const prevCount = findConversationTurnElements(root).length;
-        const prevFirst = findConversationTurnElements(root)[0];
-        const prevFirstText = prevFirst ? parseTurnElement(prevFirst).text : "";
-
-        scroller.scrollTop = 0;
-        scroller.dispatchEvent(new Event("scroll"));
-        await sleep(380);
-
-        const curHeight = scroller.scrollHeight;
-        const curEls = findConversationTurnElements(root);
-        const curFirstText = curEls[0] ? parseTurnElement(curEls[0]).text : "";
-
-        if (
-          curHeight === prevHeight &&
-          curEls.length === prevCount &&
-          curFirstText === prevFirstText
-        ) {
-          stableRounds++;
-          if (stableRounds >= 2) break;
-        } else {
-          stableRounds = 0;
-        }
-      }
-    }
-
-    // 展开被折叠的用户长提问（仅点击 user-query 内明确 aria-expanded="false" 的展开按钮）
-    const expandBtns = Array.from(
-      root.querySelectorAll('user-query button[aria-expanded="false"], [data-test-id="user-query"] button[aria-expanded="false"]')
-    ).filter((b) => isElementVisible(b));
-    if (expandBtns.length > 0) {
-      for (const b of expandBtns) {
-        try {
-          b.click();
-        } catch (_) {}
-      }
-      await sleep(250);
-    }
-
-    // 记录顶部首条状态（同时校验节点连接与正文一致，避免虚拟列表节点复用误判）
-    const topEls = findConversationTurnElements(root);
-    const firstElAtTop = topEls[0] || null;
-    const firstParsedAtTop = firstElAtTop ? parse(firstElAtTop) : null;
-
-    let merged = topEls.map(parse).filter((t) => t.text);
-
-    // 阶段 2：按视口步长从顶到底扫描合并
-    const step = Math.max(260, Math.floor(clientH * 0.75));
-    if (scroller.scrollHeight > clientH + 80) {
-      let pos = 0;
-      let bottomStable = 0;
-      for (let s = 0; s < 250 && !state.abortRequested; s++) {
-        const maxTop = Math.max(0, scroller.scrollHeight - (scroller.clientHeight || clientH));
-        const targetPos = Math.min(pos, maxTop);
-        scroller.scrollTop = targetPos;
-        await sleep(140);
-
-        const snap = findConversationTurnElements(root)
-          .map(parse)
-          .filter((t) => t.text);
-        merged = mergeTurnSnapshots(merged, snap);
-
-        const newMaxTop = Math.max(0, scroller.scrollHeight - (scroller.clientHeight || clientH));
-        if (targetPos >= newMaxTop - 2) {
-          bottomStable++;
-          if (bottomStable >= 2) break;
-        } else {
-          bottomStable = 0;
-        }
-        pos = targetPos + step;
-      }
-    }
-
-    // 仅当顶部原节点仍在 DOM 且内容未因虚拟列表复用而改变、且 DOM 全量不少于合并量时才直取 DOM
-    let finalTurns = merged;
-    if (firstElAtTop && document.contains(firstElAtTop) && firstParsedAtTop) {
-      const currentFirst = parse(firstElAtTop);
-      const fullDomTurns = findConversationTurnElements(root)
-        .map(parse)
-        .filter((t) => t.text);
-      if (
-        turnEquals(currentFirst, firstParsedAtTop) &&
-        fullDomTurns.length >= merged.length
-      ) {
-        finalTurns = fullDomTurns;
-      }
-    }
-
-    scroller.scrollTop = origScrollTop;
-    return finalTurns;
-  }
-
-  function isComposerElement(el) {
-    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
-    if (
-      el.closest(
-        'rich-textarea, form, .input-area, .text-input-field, [class*="prompt-input"], [class*="chat-input"], [class*="composer"]'
-      )
-    ) {
-      return true;
-    }
-    const aria = (el.getAttribute("aria-label") || "").toLowerCase();
-    if (/输入|提问|prompt|ask|message|chat/.test(aria) && el.getAttribute("contenteditable") === "true") {
-      return true;
-    }
-    return false;
-  }
-
-  function findVerifiedNoteDetailContainer(root = document) {
-    const selectors = [
-      NOTE_EDITOR_SELECTOR,
-      NOTE_BODY_SELECTOR,
-      '[class*="artifact-viewer"]',
-      "article",
-      '[role="article"]'
-    ];
-    for (const sel of selectors) {
-      const candidates = Array.from(root.querySelectorAll(sel)).filter(
-        (el) =>
-          isElementVisible(el) &&
-          !el.closest(`#${PANEL_ID}, #${MODAL_ID}, nav, [role="navigation"], bard-sidenav, user-query, model-response, chat-message`) &&
-          !isComposerElement(el) && !el.querySelector("user-query, model-response, chat-message")
-      );
-      if (candidates.length > 0) {
-        return candidates[0];
-      }
-    }
-    return null;
-  }
-
-  async function extractCurrentConversationPayload(options = {}) {
-    const { scopeRoot = null, preferNoteDetail = false, notebook, item } = options;
-    const route = parseRoute();
-    const extractRoot = scopeRoot || getMainContainer();
-    const images = createImageCollector();
-
-    let noteRoot = preferNoteDetail ? scopeRoot || findVerifiedNoteDetailContainer() : null;
-    if (!noteRoot && (route.subItemId || route.hasItemParam)) {
-      noteRoot = findVerifiedNoteDetailContainer(extractRoot);
-    }
-    const turns = noteRoot ? [] : await scrollAndCollectTurns(extractRoot, images);
-    if (!noteRoot && !turns.length) noteRoot = findVerifiedNoteDetailContainer(extractRoot);
-    let bodyMd = "";
-    if (noteRoot) {
-      const body = Array.from(noteRoot.querySelectorAll(EDITOR_TEXT_SELECTOR)).find(isElementVisible);
-      bodyMd = normalizeMarkdown(domToMarkdown(body || noteRoot, 0, images));
-    } else {
-      bodyMd = turns.map(t => {
-        const heading = t.role === "user" ? "### 👤 用户" : "### ✨ Gemini";
-        return `${heading}\n\n${t.text}`;
-      }).join("\n\n---\n\n");
-    }
-
-    if (location.href !== route.href || (noteRoot && !noteRoot.isConnected)) {
-      throw new Error("提取期间页面已切换，请在目标条目重新同步。");
-    }
-    const clicked = !notebook && selectedNoteEntry(route, noteRoot);
-    const membership = notebook || resolveCurrentNotebookMembership(route);
-    const title = getConversationTitle({
-      route, membership, turns, noteRoot, bodyMd, images, itemTitle: item?.title || clicked?.itemTitle
-    });
-    const folderPath = buildTargetFolderPath(membership);
-    const nbName = membership.inNotebook ? membership.notebookTitle : "";
-    const noteId = noteRoot?.getAttribute("data-note-id") ||
-      noteRoot?.querySelector("[data-note-id]")?.getAttribute("data-note-id");
-    const localId = route.itemParamId || route.subItemId || noteId || item?.stableId || clicked?.stableId;
-    let sourceId = "";
-    if (route.chatId && !noteRoot) sourceId = "chat:" + route.chatId;
-    else if (localId) sourceId = `item:${membership.notebookId || route.host}:${localId}`;
-    else if (route.notebookId && !noteRoot && !item?.key) sourceId = "main:" + route.notebookId;
-
-    const metaLines = [
-      `- 同步时间：${formatNow()}`,
-      nbName ? `- 所属笔记本：${nbName}` : "- 分类：独立对话（未归入笔记本）",
-      `- 保存目录：${formatDisplayTargetPath(folderPath)}`,
-      `- 来源链接：${location.href}`,
-      `- 导出版本：${SYNC_VERSION}`,
-      turns.length > 0 ? `- 消息条数：${turns.length}（用户 ${turns.filter(t => t.role === "user").length}，Gemini ${turns.filter(t => t.role === "assistant").length}）` : null
-    ].filter(Boolean);
-
-    return {
-      title,
-      images,
-      sourceId,
-      fileName: sanitizeFileName(title),
-      folderPath,
-      membership,
-      turnCount: turns.length,
-      bodyMd,
-      content: `# ${title}\n\n${metaLines.join("\n")}\n\n---\n\n${bodyMd}\n`
-    };
-  }
-
-  // ===================== 笔记本条目列表发现与整本同步 =====================
-  const IGNORE_ITEM_TEXT_RE =
-    /^(新建|新建对话|新对话|添加|添加来源|添加笔记|上传|创建|分享|共享|设置|删除|重命名|更多|展开|收起|搜索|登录|退出|导出|同步|返回|关闭|取消|确认|音频概览|工作室|new chat|add source|add note|create|share|settings|delete|rename|more|search|sign in|export|back|close|cancel|studio|audio overview|notebook guide)$/i;
-
-  const EXCLUDE_ANCESTOR_SELECTOR =
-    'nav, header, footer, [role="navigation"], [role="banner"], [role="menu"], [role="dialog"], bard-sidenav, side-navigation-content, #nb-sync-drive-panel, #nb-sync-settings-modal, user-query, model-response, chat-message';
-
-  function extractItemTitle(el) {
-    const titleEl = el.querySelector(
-      '.conversation-title, .note-title, [data-test-id="conversation-title"], [data-test-id="note-title"], .mdc-list-item__primary-text'
-    ) || el.querySelector('h1, h2, h3, h4, [class*="title"]:not([class*="subtitle"]), [data-test-id*="title"]');
-    const text = getCleanTextWithoutIcons(titleEl || el);
-    const tooltip = (titleEl?.getAttribute("title") || el.getAttribute("title") || "").trim();
-    if (!text || (/(?:…|\.\.\.)$/.test(text) && tooltip.startsWith(text.replace(/(?:…|\.\.\.)$/, "")))) {
-      return tooltip || text;
-    }
-    return text;
-  }
-
-  function dedupeKeepInnermost(elements) {
-    const arr = Array.from(elements);
-    return arr.filter((el) => !arr.some((other) => other !== el && el.contains(other)));
-  }
-
-  function isListWrapperContainer(el) {
-    const role = (el.getAttribute("role") || "").toLowerCase();
-    if (role === "list" || role === "grid" || role === "listbox") return true;
-    const sig = `${el.tagName} ${typeof el.className === "string" ? el.className : ""} ${
-      el.getAttribute("data-test-id") || ""
-    }`.toLowerCase();
-    return /\b(conversation-list|chat-list|notebook-list|note-list|artifact-list|items-list)\b/.test(
-      sig
-    );
-  }
-
-  function findSafeClickTarget(itemEl, expectedHref = null) {
-    if (itemEl.tagName === "A") return itemEl;
-    if (expectedHref) {
-      const anchors = Array.from(itemEl.querySelectorAll("a[href]"));
-      for (const a of anchors) {
-        try {
-          const u = new URL(a.getAttribute("href"), location.origin);
-          if (u.href === expectedHref) return a;
-        } catch (_) {}
-      }
-    }
-    const titleEl = itemEl.querySelector(
-      'h1, h2, h3, h4, [class*="title"], [data-test-id*="title"], .mdc-list-item__primary-text'
-    );
-    if (
-      titleEl &&
-      !titleEl.closest('button[aria-haspopup], [aria-label*="更多"], [aria-label*="More" i]')
-    ) {
-      return titleEl;
-    }
-    return itemEl;
-  }
-
-  const EPHEMERAL_DOM_ID_RE = /^(?:mat-|mdc-|cdk-|ng-|ember|react-|yui_)/i;
-
-  function getStableItemId(el) {
-    const explicit =
-      el.getAttribute("data-item-id") ||
-      el.getAttribute("data-note-id") ||
-      el.getAttribute("data-conversation-id") ||
-      el.getAttribute("data-id");
-    if (explicit) return explicit;
-    // 忽略 Angular/Material 自动生成的临时自增 DOM ID（返回列表后会重新编号，导致后续条目无法定位）
-    if (el.id && !EPHEMERAL_DOM_ID_RE.test(el.id)) return el.id;
-    return null;
-  }
-
-  function isSameOriginItemLink(url, curRoute) {
-    if (url.origin !== location.origin) return false;
-    if (url.href === location.href) return false;
-
-    const parsedTarget = parseRoute(url.href);
-    if (parsedTarget.notebookId && parsedTarget.notebookId !== curRoute.notebookId) return false;
-    return Boolean(parsedTarget.chatId || (parsedTarget.notebookId &&
-      (parsedTarget.subItemId || parsedTarget.hasItemParam)));
-  }
-
-  function findNotebookItems() {
-    const main = getMainContainer();
-    const curRoute = parseRoute();
-    const items = [];
-    const seenKeys = new Set();
-    const coveredElements = [];
-    const titleOccCount = new Map();
-
-    const tryPush = (el, href) => {
-      if (!isElementVisible(el)) return;
-      if (el.closest(EXCLUDE_ANCESTOR_SELECTOR)) return;
-      if (isListWrapperContainer(el)) return;
-
-      const rect = el.getBoundingClientRect();
-      if (rect.width < 40 || rect.height < 20) return;
-
-      const title = extractItemTitle(el);
-      if (!title || IGNORE_ITEM_TEXT_RE.test(title)) return;
-
-      let key;
-      const stableId = getStableItemId(el);
-      const occ = (titleOccCount.get(title) || 0) + 1;
-      titleOccCount.set(title, occ);
-      if (href) {
-        key = `href::${href}`;
-      } else if (stableId) {
-        key = `id::${stableId}`;
-      } else {
-        key = `card::${title}::#${occ}`;
-      }
-
-      if (seenKeys.has(key)) return;
-      seenKeys.add(key);
-      coveredElements.push(el);
-      items.push({ key, title, titleOcc: occ, href: href || null, stableId, el });
-    };
-
-    // 1. 收集同源条目链接（支持 /app/、/gem/.../、/chat/、以及 /notebook/<id>/ 子路径/参数/哈希）
-    const anchors = Array.from(main.querySelectorAll("a[href]"));
-    for (const a of anchors) {
-      let url;
-      try {
-        url = new URL(a.getAttribute("href"), location.href);
-      } catch (_) {
-        continue;
-      }
-      if (isSameOriginItemLink(url, curRoute)) {
-        tryPush(a, url.href);
-      }
-    }
-
-    // 2. 同时扫描可点击条目卡片（不因发现 1 个链接就提前跳过卡片扫描）
-    const cardSelectors = [
-      '[data-test-id="conversation-item"]',
-      '[data-test-id="conversation"]',
-      '[data-test-id*="chat-item"]',
-      '[data-test-id*="notebook-item"]',
-      '[data-test-id*="note-card"]',
-      '[data-test-id*="artifact-card"]',
-      '[data-test-id*="artifact-item"]',
-      "mat-list-item",
-      "mat-card",
-      '[role="listitem"]',
-      '[class*="conversation-item"]',
-      '[class*="notebook-chat"]',
-      '[class*="thread-item"]',
-      '[class*="project-item"]',
-      '[class*="chat-card"]',
-      '[class*="notebook-item"]',
-      '[class*="note-card"]',
-      '[class*="artifact-item"]'
-    ].join(", ");
-
-    const rawCards = Array.from(main.querySelectorAll(cardSelectors)).filter(
-      (el) => isElementVisible(el) && !isListWrapperContainer(el)
-    );
-    // 保留最内层叶子卡片，避免外层列表容器吞掉内部多张卡片
-    const cards = dedupeKeepInnermost(rawCards);
-
-    for (const card of cards) {
-      // 已经由内部链接收录过的卡片不重复计入
-      if (coveredElements.some((cov) => cov === card || card.contains(cov) || cov.contains(card))) {
-        continue;
-      }
-      // 仅当卡片内部所有链接都是外部链接且没有其它可交互结构时才跳过纯外链来源
-      const cardAnchors = Array.from(card.querySelectorAll("a[href]"));
-      if (cardAnchors.length > 0) {
-        const hasSameOrigin = cardAnchors.some((a) => {
-          try {
-            return new URL(a.getAttribute("href"), location.origin).origin === location.origin;
-          } catch (_) {
-            return false;
-          }
-        });
-        if (!hasSameOrigin) continue;
-      }
-      tryPush(card, null);
-    }
-
-    return sortByDocumentOrder(items.map((x) => x.el)).map((el) =>
-      items.find((x) => x.el === el)
-    );
-  }
-
-  async function collectAllNotebookItems() {
-    const firstVisible = findNotebookItems();
-    const sampleEl = firstVisible[0] ? firstVisible[0].el : getMainContainer().firstElementChild;
-    const scroller = findScrollContainer(sampleEl);
-    const origScrollTop = scroller.scrollTop;
-
-    const orderedKeys = [];
-    const descriptorMap = new Map();
-
-    const recordCurrent = () => {
-      const visible = findNotebookItems();
-      let added = 0;
-      for (const it of visible) {
-        if (!descriptorMap.has(it.key)) {
-          orderedKeys.push(it.key);
-          descriptorMap.set(it.key, {
-            key: it.key,
-            title: it.title,
-            titleOcc: it.titleOcc || 1,
-            href: it.href,
-            stableId: it.stableId,
-            scrollTopHint: scroller.scrollTop
-          });
-          added++;
-        }
-      }
-      return added;
-    };
-
-    scroller.scrollTop = 0;
-    await sleep(200);
-    recordCurrent();
-
-    const clientH = scroller.clientHeight || 600;
-    const step = Math.max(240, Math.floor(clientH * 0.75));
-    if (scroller.scrollHeight > clientH + 40) {
-      let pos = 0;
-      let bottomStable = 0;
-      for (let i = 0; i < 120 && !state.abortRequested; i++) {
-        const maxTop = Math.max(0, scroller.scrollHeight - (scroller.clientHeight || clientH));
-        const targetPos = Math.min(pos, maxTop);
-        scroller.scrollTop = targetPos;
-        await sleep(250);
-        const added = recordCurrent();
-
-        const newMaxTop = Math.max(0, scroller.scrollHeight - (scroller.clientHeight || clientH));
-        if (targetPos >= newMaxTop - 2 && added === 0) {
-          bottomStable++;
-          if (bottomStable >= 2) break;
-        } else {
-          bottomStable = 0;
-        }
-        pos = targetPos + step;
-      }
-    }
-
-    scroller.scrollTop = origScrollTop;
-    await sleep(150);
-
-    return orderedKeys.map((k, idx) => ({ ...descriptorMap.get(k), index: idx }));
-  }
-
-  async function locateItemOnNotebookPage(target) {
-    const matchFrom = (list) => {
-      const exact =
-        list.find((x) => x.key === target.key) ||
-        (target.href ? list.find((x) => x.href === target.href) : null) ||
-        (target.stableId ? list.find((x) => x.stableId === target.stableId) : null);
-      if (exact) return exact;
-      // 回退：列表重挂载后若无 href/stableId，按标题及同名序号重新匹配
-      if (target.title && !target.href && !target.stableId) {
-        const sameTitle = list.filter((x) => x.title === target.title);
-        if (sameTitle.length > 0) {
-          return sameTitle[(target.titleOcc || 1) - 1] || null;
-        }
-      }
-      return null;
-    };
-
-    let found = matchFrom(findNotebookItems());
-    if (found) return found;
-
-    // 虚拟列表：滚动到记录的 scrollTopHint，未命中再从顶到底扫一遍定位
-    const visible = findNotebookItems();
-    const scroller = findScrollContainer(visible[0] ? visible[0].el : getMainContainer().firstElementChild);
-
-    if (typeof target.scrollTopHint === "number") {
-      scroller.scrollTop = target.scrollTopHint;
-      await sleep(250);
-      found = matchFrom(findNotebookItems());
-      if (found) return found;
-    }
-
-    const clientH = scroller.clientHeight || 600;
-    const step = Math.max(240, Math.floor(clientH * 0.75));
-    let pos = 0;
-    for (let i = 0; i < 120 && !state.abortRequested; i++) {
-      const maxTop = Math.max(0, scroller.scrollHeight - (scroller.clientHeight || clientH));
-      const targetPos = Math.min(pos, maxTop);
-      scroller.scrollTop = targetPos;
-      await sleep(200);
-      found = matchFrom(findNotebookItems());
-      if (found) return found;
-      if (targetPos >= maxTop - 2) break;
-      pos = targetPos + step;
-    }
-    return null;
-  }
-
-  function findOpenDetailOverlay() {
-    // 不能根据弹窗尺寸或字数推测它是笔记，普通设置/分享弹窗也可能很大。
-    const overlays = document.querySelectorAll('[role="dialog"], .cdk-overlay-pane');
-    for (const el of overlays) {
-      if (isElementVisible(el) && findVerifiedNoteDetailContainer(el)) return el;
-    }
-    return Array.from(document.querySelectorAll(NOTE_EDITOR_SELECTOR)).find(
-      el => isElementVisible(el) && !isComposerElement(el) &&
-        !el.closest("user-query, model-response, chat-message, [role='navigation'], nav")
-    ) || null;
-  }
-
-  function isOnExactNotebookOverview(notebookId) {
-    const r = parseRoute();
-    return Boolean(notebookId && r.notebookId === notebookId && !r.subItemId && !r.hasItemParam);
-  }
-
-  function readItemView() {
-    const overlay = findOpenDetailOverlay();
-    const main = getMainContainer();
-    const turn = !overlay && findConversationTurnElements(main)[0];
-    const note = overlay || findVerifiedNoteDetailContainer(main);
-    const signature = el => {
-      const text = (el?.innerText || "").trim();
-      return `${text.length}:${text.slice(0, 80)}:${text.slice(-80)}`;
-    };
-    return { overlay, note, turn, noteSig: signature(note), chatSig: signature(turn) };
-  }
-
-  async function waitForItemLoaded({ beforeUrl, before, expectedHref }) {
-    const deadline = Date.now() + 12000;
-    const expected = expectedHref && parseRoute(expectedHref);
-    let lastSig = "";
-    let stableCount = 0;
-
-    while (Date.now() < deadline && !state.abortRequested) {
-      await sleep(300);
-      const urlChanged = location.href !== beforeUrl;
-      const view = readItemView();
-      const newNote = view.note && (view.note !== before.note || view.noteSig !== before.noteSig);
-      const newChat = view.turn && (view.turn !== before.turn || view.chatSig !== before.chatSig);
-      const matches = !expected || sameItemRoute(parseRoute(), expected) ||
-        (!urlChanged && view.overlay && newNote);
-      // SPA 可能先切路由再替换正文。列表、按钮或地址变化本身都不代表已切到目标条目。
-      if (!matches || (!newChat && !newNote)) {
-        stableCount = 0;
-        continue;
-      }
-      const detailRoot = newNote && (!newChat || view.overlay) ? view.note : null;
-      const sig = location.href + (detailRoot ? view.noteSig : getMainContainer().innerText);
-      stableCount = sig === lastSig ? stableCount + 1 : 0;
-      lastSig = sig;
-      if (stableCount >= 2) {
-        return { ok: true, detailRoot };
-      }
-    }
-
-    return { ok: false, detailRoot: findOpenDetailOverlay() };
-  }
-
-  function findExactNotebookLink(notebookId, { allowSidebar = true, allowHidden = false } = {}) {
-    const anchors = Array.from(document.querySelectorAll('a[href*="/notebook/"]'));
-    const matching = [];
-    for (const a of anchors) {
-      if (a.closest(`#${PANEL_ID}, #${MODAL_ID}`)) continue;
-      if (!allowHidden && !isElementVisible(a)) continue;
-      try {
-        const r = parseRoute(a.getAttribute("href"));
-        if (r.notebookId !== notebookId || r.subItemId || r.hasItemParam) continue;
-      } catch (_) {
-        continue;
-      }
-      const inSidebar = Boolean(a.closest('bard-sidenav, nav, [role="navigation"], [class*="sidenav"]'));
-      if (inSidebar && !allowSidebar) continue;
-      matching.push({ el: a, inSidebar });
-    }
-    // 优先非侧边栏的精确返回链接，其次侧边栏中对应 notebookId 的链接（Angular SPA 原生跳转）
-    const nonSidebar = matching.find((m) => !m.inSidebar);
-    if (nonSidebar) return nonSidebar.el;
-    return matching.length > 0 ? matching[0].el : null;
-  }
-
-  function findBackOrCloseButton(root = document) {
-    const buttons = Array.from(root.querySelectorAll('button, [role="button"]'));
-    for (const b of buttons) {
-      if (!isElementVisible(b)) continue;
-      if (b.closest(`#${PANEL_ID}, #${MODAL_ID}`)) continue;
-      if (b.closest('bard-sidenav, nav, [role="navigation"]')) continue;
-
-      const aria = `${b.getAttribute("aria-label") || ""} ${b.getAttribute("title") || ""}`.trim();
-      if (/菜单|侧边栏|导航|menu|sidenav|sidebar|navigation|drawer/i.test(aria)) continue;
-      if (/返回|关闭|back|close/i.test(aria)) return b;
-
-      const iconEl = b.querySelector("mat-icon, .google-symbols, .material-icons");
-      const iconText = (iconEl ? iconEl.textContent : "").trim().toLowerCase();
-      if (
-        iconText === "arrow_back" ||
-        iconText === "arrow_back_ios" ||
-        iconText === "chevron_left" ||
-        iconText === "close"
-      ) {
-        return b;
-      }
-    }
-    return null;
-  }
-
-  async function returnToNotebookPage(notebookUrl, notebookId, openedDetailEl, attemptIndex = 0) {
-    const startHref = location.href;
-    const waitReturn = async (maxMs) => {
-      const deadline = Date.now() + maxMs;
-      while (Date.now() < deadline && !state.abortRequested) {
-        await sleep(250);
-        const backOnOverview = isOnExactNotebookOverview(notebookId);
-        const detailClosed = !openedDetailEl || !isElementVisible(openedDetailEl);
-        if (backOnOverview && detailClosed && findNotebookItems().length > 0) {
-          await sleep(250);
-          return true;
-        }
-      }
-      return false;
-    };
-
-    if (location.href !== notebookUrl) {
-      // 策略 1：优先点击页面内精确指向当前 notebookId 的链接（先正文/顶栏，再左侧栏，重试时兼容已折叠的侧边栏）
-      const exactLink = findExactNotebookLink(notebookId, {
-        allowSidebar: true,
-        allowHidden: attemptIndex > 0
+  function renderAnswer(candidate, images) {
+    let text = candidate[1]?.[0] ?? "";
+    if (typeof text !== "string") throw new Error("Gemini 正文格式无法识别。");
+    if (/^https?:\/\/googleusercontent\.com\/card_content\//.test(text) && typeof candidate[22]?.[0] === "string")
+      text = candidate[22][0];
+
+    const media = new Map();
+    for (const picture of richField(candidate, 1) || []) {
+      const src = picture?.[7]?.[0];
+      if (typeof src !== "string") continue;
+      media.set(src.split("/").pop(), {
+        urls: [picture[0]?.[0]?.[0], picture[3]?.[0]?.[0]], alt: picture[0]?.[4] || "配图", kind: "web"
       });
-      if (exactLink) {
-        console.log("[NB-Sync] 返回列表：点击精确笔记本链接", exactLink.getAttribute("href"));
-        exactLink.click();
-        if (await waitReturn(5000)) return true;
-      }
-
-      // 策略 2：尝试页面内返回按钮（含 arrow_back 图标）
-      if (!isOnExactNotebookOverview(notebookId)) {
-        const backBtn = findBackOrCloseButton(document);
-        if (backBtn) {
-          console.log("[NB-Sync] 返回列表：点击返回按钮", backBtn.getAttribute("aria-label") || backBtn.textContent);
-          backBtn.click();
-          if (await waitReturn(4000)) return true;
-        }
-      }
-
-      // 策略 3：调用 history.back()（若中间落到 /app 等过渡页，再退一步）
-      if (!isOnExactNotebookOverview(notebookId)) {
-        console.log("[NB-Sync] 返回列表：执行 history.back()，当前 URL =", location.href);
-        history.back();
-        if (await waitReturn(3500)) return true;
-
-        if (!isOnExactNotebookOverview(notebookId) && location.href !== startHref) {
-          console.log("[NB-Sync] 返回落到过渡页，再次 history.back()，当前 URL =", location.href);
-          history.back();
-          if (await waitReturn(3500)) return true;
-        }
-      }
-    } else {
-      // 同 URL 弹窗/抽屉场景：先在详情容器内找关闭/返回按钮，再全页找，最后发 Escape
-      const closeBtn =
-        (openedDetailEl && openedDetailEl.isConnected && findBackOrCloseButton(openedDetailEl)) ||
-        findBackOrCloseButton(document);
-      if (closeBtn) {
-        console.log("[NB-Sync] 同 URL 返回：点击关闭/返回按钮");
-        closeBtn.click();
-      } else {
-        console.log("[NB-Sync] 同 URL 返回：触发 Escape");
-        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-      }
-      if (await waitReturn(5000)) return true;
     }
-
-    console.warn("[NB-Sync] 返回列表未成功，当前 URL =", location.href, "目标 =", notebookUrl);
-    return false;
+    const generated = richField(candidate, 7)?.[0] || [];
+    for (const [i, picture] of generated.entries()) {
+      const key = picture?.[1]?.[0] || `http://googleusercontent.com/image_generation_content/${i}`;
+      const info = picture?.[0]?.[3];
+      if (typeof key !== "string") continue;
+      media.set(key.replace(/^https?:\/\/googleusercontent\.com\//, ""), {
+        urls: [info?.[3]], alt: info?.[2] || "生成图", kind: "generated"
+      });
+    }
+    const inserted = new Set();
+    function emit(key, label) {
+      const match = media.get(key);
+      inserted.add(key);
+      return images.mark(match?.urls || [], label || match?.alt || "图片", match?.kind || "missing");
+    }
+    // 只替换卡片协议。代码中的标签示例、表格、公式及普通 Markdown 保持原样。
+    const render = part => part
+      .replace(/!\[([^\]\n]*)\]\(https?:\/\/googleusercontent\.com\/(image_generation_content\/[\w-]+|image_agent_tag_[\w-]+)\)/g,
+        (_, alt, key) => emit(key, alt))
+      .replace(/<Image\b(?:[^>"']|"[^"]*"|'[^']*')*\/?>/g, tag => {
+        const src = attribute(tag, "src");
+        if (!src.startsWith("image_agent_tag_") && !media.has(src)) return tag;
+        const caption = attribute(tag, "caption");
+        return emit(src, attribute(tag, "alt")) + (caption ? "\n\n" + caption : "");
+      })
+      .replace(/<\/?(?:Carousel|Sequence|ElicitationsGroup)\b[^>]*>/g, tag => {
+        const label = attribute(tag, "message");
+        return label ? "\n\n" + label + "\n" : "";
+      })
+      .replace(/<Step\b[^>]*>/g, tag => "\n\n" + [attribute(tag, "title"), attribute(tag, "subtitle")].filter(Boolean).join(" — ") + "\n\n")
+      .replace(/<\/Step>/g, "\n")
+      .replace(/<Expansion\b[^>]*>/g, tag => attribute(tag, "term") + "（")
+      .replace(/<\/Expansion>/g, "）")
+      .replace(/<(?:FollowUp|Elicitation)\b[^>]*>/g, tag => "\n- " + (attribute(tag, "label") || attribute(tag, "query")))
+      .replace(/<\/(?:FollowUp|Elicitation)>/g, "")
+      .replace(/https?:\/\/googleusercontent\.com\/(image_generation_content\/[\w-]+|image_agent_tag_[\w-]+)/g,
+        (_, key) => emit(key));
+    const pieces = text.split(/(^[ \t]*(?:`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*(?:`{3,}|~{3,})[ \t]*$|`+[^`\n]*`+)/gm);
+    text = pieces.map((p, i) => i % 2 ? p : render(p)).join("");
+    for (const [key, image] of media) {
+      if (image.kind === "generated" && !inserted.has(key)) text += "\n\n" + emit(key);
+    }
+    return text.trim();
   }
 
-  // GAS 按文件名覆盖。单条和整本共用同一份目录索引，只有成功写入后才记录归属。
+  // 原生历史按时间倒序返回。保留选中的候选，不导出思考过程、被切换掉的回答或附件上下文。
+  async function geminiHistory(rpc, chatId) {
+    const cid = "c_" + chatId;
+    const entries = await readPages(async cursor => {
+      const data = await rpc(RPC.history, [cid, 10, cursor, 1, [0], [4, 52, 12], null, 1], "/app/" + chatId);
+      if (!Array.isArray(data)) throw new Error("Gemini 历史响应异常。");
+      return { entries: data[0], next: data[1] };
+    }, "Gemini 历史");
+    const unique = new Map();
+    for (const turn of entries) {
+      const id = turn?.[0]?.[1];
+      if (!Array.isArray(turn) || turn[0]?.[0] !== cid || typeof id !== "string" || !id)
+        throw new Error("返回了其他对话或没有消息 ID，已停止保存。");
+      if (!unique.has(id)) unique.set(id, turn);
+    }
+    if (!unique.size) throw new Error("未取得任何已保存的对话消息。");
+    const rows = [...unique.values()].reverse();
+    const turns = [];
+    const images = createImageCollector();
+    for (const [i, row] of rows.entries()) {
+      const parent = row[1]?.[1];
+      if ((row[1]?.[0] && row[1][0] !== cid) || (parent && parent !== rows[i - 1]?.[0]?.[1]))
+        throw new Error("对话历史存在缺页或分支，未覆盖已有文件。");
+      const prompt = row[2]?.[0];
+      const question = prompt?.[0] ?? "";
+      if (typeof question !== "string") throw new Error("无法解析用户提问。");
+      const uploads = uploadedPictures(prompt, images);
+      const userText = [...uploads, question].filter(Boolean).join("\n\n").trim();
+      if (userText) turns.push({ role: "user", text: userText, hasText: !!question.trim() });
+      const candidates = row[3]?.[0];
+      // 有多个候选时，下一轮指向的版本才是实际延续的分支。
+      const selected = rows[i + 1]?.[1]?.[2] || row[3]?.[3];
+      const choice = Array.isArray(candidates) && (selected
+        ? candidates.find(candidate => candidate?.[0] === selected) : candidates[0]);
+      if (!choice || (choice[8]?.[0] != null && choice[8][0] !== 2))
+        throw new Error("有回答尚未完成或未找到选中的版本，请稍后重试。");
+      const answer = renderAnswer(choice, images);
+      if (!answer) throw new Error("有回答没有可导出的内容。");
+      if (!userText) throw new Error("有提问缺少正文及可识别的图片，已停止保存。");
+      turns.push({ role: "assistant", text: answer });
+    }
+    const latest = rows.at(-1);
+    const notebookId = typeof latest[7] === "string" && latest[7].match(/^notebooks\/([\w-]+)$/)?.[1];
+    return { turns, images, notebookId: notebookId || "", notebookTitle: notebookId && usableTitle(latest[9]?.[0]) };
+  }
+
+  function buildItem({ title, sourceId, url, notebookTitle, turns = [], images, body, domain }) {
+    const folderPath = folderFor(notebookTitle);
+    const users = turns.filter(t => t.role === "user").length;
+    const bodyMd = body || turns.map(t =>
+      (t.role === "user" ? "### 👤 用户" : "### ✨ Gemini") + "\n\n" + t.text
+    ).join("\n\n---\n\n");
+    if (!bodyMd.trim()) throw new Error("没有可保存的正文。");
+    const meta = [
+      "- 同步时间：" + formatNow(),
+      notebookTitle ? "- 所属笔记本：" + notebookTitle : "- 分类：独立对话（未归入笔记本）",
+      "- 保存目录：" + formatDisplayTargetPath(folderPath),
+      "- 来源链接：" + url,
+      "- 读取方式：" + domain,
+      "- 导出版本：" + SYNC_VERSION,
+      turns.length ? `- 消息条数：${turns.length}（用户 ${users}，Gemini ${turns.length - users}）` : ""
+    ].filter(Boolean);
+    return {
+      title, fileName: sanitizeFileName(title), sourceId, folderPath, turns, images,
+      content: `# ${title}\n\n${meta.join("\n")}\n\n---\n\n${bodyMd}\n`
+    };
+  }
+
+  async function readChat(rpc, route, entry, notebook = null) {
+    const { chatId } = entry;
+    const result = await geminiHistory(rpc, chatId);
+    let membership = notebook;
+    if (!membership) {
+      const cached = getChatNotebookMap()[chatId];
+      membership = cached || (result.notebookId ? {
+        notebookId: result.notebookId, notebookTitle: result.notebookTitle || notebookName(result.notebookId)
+      } : null);
+    }
+    if (!notebookAllowed(membership?.notebookId)) throw new Error("该对话不在已配置的笔记本范围内。");
+    const question = result.turns.find(t => t.role === "user" && t.hasText);
+    const title = usableTitle(membership?.itemTitle) || usableTitle(entry.title) ||
+      usableTitle(question?.text.replace(result.images.pattern, "").trim()) || "Chat_" + chatId;
+    return buildItem({
+      title, sourceId: "chat:" + chatId, notebookTitle: membership?.notebookTitle || "",
+      url: GEMINI + route.prefix + "/app/" + chatId, turns: result.turns, images: result.images,
+      domain: "Gemini 原始对话"
+    });
+  }
+
+  // Notebook 站点还有独立的笔记、普通来源和主对话。类型 18 的索引会丢图片及部分轮次，
+  // 因此从其元数据取 c_ ID，仍读取原始对话，绝不让索引文本覆盖原文。
+  async function notebookDirectory(rpc, notebookId) {
+    const path = "/notebook/" + notebookId;
+    const result = await rpc(RPC.book, [notebookId, null, NOTE_OPTIONS, null, 0, [[null, null, [1]]]], path);
+    const book = result?.[0];
+    if (book?.[2] !== notebookId || !Array.isArray(book[1] ?? [])) throw new Error("Notebook 目录归属或格式异常。");
+    const notebookTitle = usableTitle(book[0]) || notebookName(notebookId);
+    const entries = [];
+    const ids = new Set();
+    const chats = new Set();
+    for (const source of book[1] || []) {
+      const id = source?.[0]?.[0];
+      const meta = source?.[2];
+      if (!VALID_ID.test(id || "") || !Array.isArray(meta)) throw new Error("Notebook 来源列表异常。");
+      if (ids.has(id)) continue;
+      ids.add(id);
+      const title = usableTitle(source[1]) || "Source_" + id.slice(0, 8);
+      if (meta[4] === 18) {
+        const cid = meta[13]?.[0];
+        if (!CHAT_ID.test(cid)) throw new Error("对话来源缺少 Gemini 原始 ID。");
+        if (!chats.has(cid)) entries.push({ kind: "chat", id, chatId: cid.slice(2), title });
+        chats.add(cid);
+      } else {
+        entries.push({ kind: "source", id, title, status: source[3]?.[1] });
+      }
+    }
+    const notes = await rpc(RPC.notes, [notebookId, null, null, NOTE_OPTIONS], path);
+    if (!Array.isArray(notes) || !Array.isArray(notes[0] ?? [])) throw new Error("笔记列表格式异常。");
+    for (const note of notes[0] || []) {
+      if (!note?.[1] || note[2] === 2) continue;
+      const [id, fields] = note;
+      if (!VALID_ID.test(id || "") || !Array.isArray(fields) || typeof fields[1] !== "string")
+        throw new Error("笔记数据不完整。");
+      const body = fields[1];
+      if (/^\s*\{/.test(body)) {
+        try { if (Array.isArray(JSON.parse(body)?.children)) continue; } catch { /* 普通文本 */ }
+      }
+      entries.push({ kind: "note", id, title: usableTitle(fields[4]) || "Note_" + id.slice(0, 8), body });
+    }
+    return { notebookId, notebookTitle, entries };
+  }
+
+  function renderSourceBlock(block) {
+    const table = block?.[4]?.[2];
+    if (Array.isArray(table)) {
+      const rows = table.map(row => row[2].map(cell =>
+        cell[2].map(renderSourceBlock).join("<br>").replace(/\|/g, "\\|").replace(/\n/g, "<br>")));
+      if (!rows.length) return "";
+      rows.splice(1, 0, rows[0].map(() => "---"));
+      return rows.map(row => "| " + row.join(" | ") + " |").join("\n");
+    }
+    const paragraph = block?.[2];
+    if (!Array.isArray(paragraph?.[0])) throw new Error("无法解析来源中的非文本内容。");
+    const text = paragraph[0].map(span => {
+      const value = span[2]?.[0], style = span[2]?.[1];
+      if (typeof value !== "string") throw new Error("来源段落格式异常。");
+      if (!value.trim()) return value;
+      if (style?.[7]) return "`" + value + "`";
+      const delim = (style?.[0] ? "**" : "") + (style?.[1] ? "*" : "");
+      return delim + value + delim;
+    }).join("");
+    const list = paragraph[3];
+    if (list?.[3]) {
+      const marker = list[3]["102"] === 2 ? list[3]["101"] : "-";
+      return "  ".repeat(Math.max(0, Math.min(8, Number(list[2]) || 0))) + marker + " " + text;
+    }
+    const level = paragraph[1]?.[1];
+    return level >= 5 && level <= 9 ? "#".repeat(level - 3) + " " + text : text;
+  }
+
+  async function readNotebookText(rpc, route, entry, notebook) {
+    const path = "/notebook/" + notebook.notebookId;
+    const images = createImageCollector();
+    let body = entry.body;
+    if (entry.kind === "source") {
+      if ([1, 5].includes(entry.status)) throw new Error("来源仍在处理，暂不覆盖已有文件。");
+      const data = await rpc(RPC.source, [[entry.id], [2], NOTE_OPTIONS], path);
+      const groups = data?.[3]?.[0];
+      if (data?.[0]?.[0]?.[0] !== entry.id || data[0][2]?.[4] === 18 || !Array.isArray(groups))
+        throw new Error("来源尚未就绪、身份不符或没有可用的索引正文。");
+      body = groups.flatMap(group => group.map(renderSourceBlock)).join("\n\n");
+    }
+    // 笔记中可能含 HTML 图片或 Markdown 图片。只处理确实存在于笔记中的资源引用。
+    body = body.replace(/<img\b[^>]*>/gi, tag => images.mark([attribute(tag, "src")], attribute(tag, "alt")))
+      .replace(/!\[([^\]]*)\]\((https:\/\/[^)\s]+)\)/g, (match, alt, url) =>
+        imageUrls([url]).length ? images.mark([url], alt) : match).trim();
+    return buildItem({
+      title: entry.title, sourceId: `item:${route.notebookId}:${entry.id}`,
+      url: `${route.origin}${route.prefix}${path}?${entry.kind}Id=${encodeURIComponent(entry.id)}`,
+      notebookTitle: notebook.notebookTitle, images, body,
+      domain: entry.kind === "note" ? "Notebook 笔记" : "Notebook 来源索引文本"
+    });
+  }
+
+  async function notebookMainChat(rpc, route, notebook) {
+    const path = "/notebook/" + route.notebookId;
+    const list = await rpc(RPC.conversations, [[], null, route.notebookId, 20], path);
+    if (!Array.isArray(list) || !Array.isArray(list[0] ?? [])) throw new Error("主对话列表格式异常。");
+    const first = list[0]?.[0];
+    if (first == null) return null;
+    const cid = Array.isArray(first) ? first[0] : first;
+    if (!VALID_ID.test(cid || "")) throw new Error("主对话标识不可用。");
+    const raw = await readPages(async token => {
+      const args = [NOTE_OPTIONS, null, null, cid, 20];
+      if (token) args.push(token);
+      const page = await rpc(RPC.turns, args, path);
+      if (!Array.isArray(page)) throw new Error("主对话响应异常。");
+      return { entries: page[0] ?? [], next: page[1] };
+    }, "Notebook 主对话");
+    if (!raw.length) return null;
+    const turns = [], seen = new Set();
+    for (const row of raw.reverse()) {
+      const key = row[2] + ":" + row[0];
+      if (row[0] != null && seen.has(key)) continue;
+      seen.add(key);
+      const text = row[2] === 1 ? row[3] : row[2] === 2 ? row[4]?.[0]?.[0] : null;
+      if (typeof text !== "string" || !text.trim()) throw new Error("主对话消息格式异常。");
+      turns.push({ role: row[2] === 1 ? "user" : "assistant", text, hasText: true });
+    }
+    return buildItem({
+      title: "笔记本主对话", sourceId: "main:" + route.notebookId, notebookTitle: notebook.notebookTitle,
+      url: route.origin + route.prefix + path, turns, images: createImageCollector(), domain: "Notebook 主对话"
+    });
+  }
+
   function assignFileName(item, owners, used) {
     const base = sanitizeFileName(item.fileName).replace(/\.md$/i, "").trim() || "Untitled";
     const shortId = item.sourceId && sanitizeFileName(item.sourceId.split(":").pop()).slice(-6);
@@ -2354,7 +1055,7 @@
   // ===================== 上传到 Google Drive (GAS) =====================
   function ensureConfigured() {
     const cfg = getConfig();
-    if (!cfg.gasWebhookUrl) {
+    if (!cfg.gasWebhookUrl || !cfg.secretToken) {
       openSettingsModal();
       return null;
     }
@@ -2363,6 +1064,7 @@
 
   function postToGas(payloadObj, timeoutMs = 35000) {
     return new Promise((resolve, reject) => {
+      checkActive();
       const cfg = getConfig();
       if (!cfg.gasWebhookUrl) {
         openSettingsModal();
@@ -2391,7 +1093,7 @@
               reject(new Error(data.error || "GAS 返回未知错误"));
             }
           } catch (_) {
-            console.error(`[NB-Sync] 返回异常 (${elapsed}ms, status=${res.status})：`, res.responseText);
+            console.error(`[NB-Sync] 返回异常 (${elapsed}ms, status=${res.status})`);
             reject(new Error("GAS 返回非 JSON，请检查部署权限、登录态或代理是否放行 script.google.com"));
           }
         },
@@ -2402,8 +1104,7 @@
             )
           );
         },
-        onerror: (err) => {
-          console.error("[NB-Sync] 网络错误：", err);
+        onerror: () => {
           reject(
             new Error(
               "网络请求失败，请检查代理是否覆盖 script.google.com 和 script.googleusercontent.com"
@@ -2419,7 +1120,7 @@
     return {
       folderPath, storeKey, ui, whole,
       owners: new Map(GM_getValue(storeKey, [])), used: new Set(),
-      imageCount: 0, failures: [], oldServer: false
+      written: 0, imageCount: 0, failures: [], oldServer: false
     };
   }
 
@@ -2519,8 +1220,8 @@
     if (!session.failures.length) return;
     const count = session.failures.reduce((sum, it) => sum + it.failed, 0);
     const list = session.failures.map(it => `${it.fileName}.md（${it.failed} 张）`).join("\n");
-    const hint = session.oldServer ? "请将 Code.gs 更新到 2.8 并重新部署，再次保存。" :
-      "未保存的位置已标注。可在图片加载完成后再次保存。";
+    const hint = session.oldServer ? "请将 Code.gs 更新到 2.9 并重新部署，再次保存。" :
+      "未保存的位置已标注。可刷新登录状态后再次保存。";
     alert(`正文已保存，${count} 张图片未保存。\n${list}\n\n${hint}`);
   }
 
@@ -2575,6 +1276,7 @@
       for (const it of chunk) {
         uploadedNames.push(it.fileName);
         if (it.sourceId) owners.set(it.fileName.toLowerCase(), it.sourceId);
+        session.written++;
       }
       GM_setValue(storeKey, Array.from(owners));
     }
@@ -2582,307 +1284,173 @@
     return uploadedNames;
   }
 
-  // ===================== 执行动作 =====================
-  async function handleSyncCurrentChat(ui) {
-    if (state.isSyncing) return;
-    if (!ensureConfigured()) return;
-
-    state.isSyncing = true;
-    state.abortRequested = false;
-    setSyncingUI(ui, "正在提取正文...");
-
-    try {
-      const openOverlay = findOpenDetailOverlay();
-      const payload = await extractCurrentConversationPayload(
-        openOverlay ? { scopeRoot: openOverlay, preferNoteDetail: true } : {}
-      );
-      if (!payload.bodyMd) {
-        throw new Error("未找到可保存的笔记或对话正文，请等待加载完成，或点击“诊断”检查页面。");
-      }
-
-      const session = createDriveSession(payload.folderPath, ui);
-      const item = await prepareDriveItem(session, payload);
-      setSyncingUI(ui, `上传中 (${payload.turnCount || 1} 段)...`);
-      const [name] = await uploadItemsBatchToDrive(session, [item]);
-      showDoneStatus(ui, `已保存 ${name}.md${session.imageCount ? " · " + session.imageCount + " 张图片" : ""} ✓`);
-      reportImageResults(session);
-    } catch (err) {
-      showErrorStatus(ui, err.message);
-    } finally {
-      state.isSyncing = false;
-      setTimeout(() => refreshPanel(), 2500);
+  function updateIndex(book) {
+    const entries = book.entries.filter(e => e.kind === "chat").map(e => ({
+      chatId: e.chatId, itemTitle: e.title, notebookId: book.notebookId, notebookTitle: book.notebookTitle
+    }));
+    saveChatNotebookEntries(entries);
+    if (!book.complete) return;
+    const live = new Set(entries.map(e => e.chatId));
+    const saved = getChatNotebookMap();
+    let changed = false;
+    for (const [id, value] of Object.entries(saved)) {
+      if (value?.notebookId !== book.notebookId || live.has(id)) continue;
+      delete saved[id];
+      changed = true;
     }
+    if (changed) GM_setValue(indexKey(), saved);
   }
 
-  async function handleSyncWholeNotebook(ui) {
-    if (state.isSyncing) return;
-    const cfg = ensureConfigured();
-    if (!cfg) return;
+  async function readSelection(route, whole, ui) {
+    const rpc = createReader(route);
+    const id = route.notebookId;
+    const itemId = selectedItemId(route);
+    const scope = id || getChatNotebookMap()[route.chatId]?.notebookId;
+    if (!notebookAllowed(scope)) throw new Error("不在指定的笔记本范围内。");
+    if (route.gemini && route.chatId && !whole) {
+      const item = await readChat(rpc, route, { chatId: route.chatId, title: currentTitle(route.chatId) });
+      return { items: [item], failed: [] };
+    }
+    if (!id) throw new Error("请先打开笔记本或已保存的对话。");
+    const book = route.gemini ? {
+      notebookId: id, notebookTitle: notebookName(id), entries: await geminiDirectory(rpc, id), complete: true
+    } : await notebookDirectory(rpc, id);
+    checkActive();
+    updateIndex(book);
+    let jobs = book.entries;
+    if (whole) {
+      if (!route.gemini) jobs = [{ kind: "main", title: "笔记本主对话" }, ...jobs];
+    } else if (itemId) {
+      jobs = jobs.filter(x => x.id === itemId || x.chatId === itemId.replace(/^c_/, ""));
+      if (jobs.length !== 1) throw new Error("无法唯一匹配当前条目，请重新打开目标条目。");
+    } else if (!route.gemini) {
+      jobs = [{ kind: "main", title: "笔记本主对话" }];
+    } else {
+      throw new Error("请打开单条对话。");
+    }
 
-    state.isSyncing = true;
-    state.abortRequested = false;
-
-    const route = parseRoute();
-    const notebookId = route.notebookId || "unknown";
-    const notebookUrl = location.href;
-    const notebookTitle = getNotebookTitle(notebookId);
-    const notebookFolderPath = ["Notebook", sanitizeFileName(notebookTitle)];
-
-    indexCurrentNotebookItems(notebookId, notebookTitle);
-    setSyncingUI(ui, "正在扫描笔记本条目...", true);
-
-    try {
-      const notebook = { inNotebook: true, notebookId, notebookTitle };
-      const session = createDriveSession(notebookFolderPath, ui, true);
-      const pendingUploads = [];
-      const failed = [];
-      const skipped = [];
-
-      // 1. 若笔记本页同屏自带主对话（如 NotebookLM），单独保存为“笔记本主对话.md”
-      const inlineTurns = findConversationTurnElements();
-      if (inlineTurns.length > 0) {
-        setSyncingUI(ui, "正在提取笔记本主对话...", true);
-        const mainChat = await extractCurrentConversationPayload({ notebook });
-        if (mainChat.bodyMd) pendingUploads.push(await prepareDriveItem(session, mainChat));
-      }
-
-      // 2. 分步滚动并累计所有条目（兼容虚拟列表）
-      const initialItems = await collectAllNotebookItems();
-      indexCurrentNotebookItems(notebookId, notebookTitle);
-      console.log("[NB-Sync] 开始整本同步：", {
-        notebookTitle,
-        notebookFolderPath,
-        discoveredCount: initialItems.length,
-        items: initialItems.map((it) => ({ title: it.title, href: it.href, stableId: it.stableId }))
-      });
-
-      if (initialItems.length === 0 && pendingUploads.length === 0) {
-        throw new Error(
-          "未识别到可进入的笔记本条目。请点击“诊断”查看页面信息，或先点进单条对话使用“保存当前对话”。"
-        );
-      }
-
-      // 3. 在离开每条笔记前处理临时图片，队列只保留最终的 Markdown。
-      let returnStopReason = "";
-      for (let i = 0; i < initialItems.length; i++) {
-        if (state.abortRequested) break;
-        const target = initialItems[i];
-        setSyncingUI(
-          ui,
-          `抓取 (${i + 1}/${initialItems.length})：${target.title.slice(0, 12)}...`,
-          true
-        );
-
-        const matched = await locateItemOnNotebookPage(target);
-        if (!matched) {
-          console.warn("[NB-Sync] 列表中未定位到条目：", target.title);
-          skipped.push({ title: target.title, reason: "返回后未能定位该条目" });
-          continue;
-        }
-
-        const beforeUrl = location.href;
-        const before = readItemView();
-        const clickTarget = findSafeClickTarget(matched.el, target.href);
-
-        const prevTargetAttr = clickTarget.getAttribute && clickTarget.getAttribute("target");
+    const results = new Array(jobs.length);
+    const failed = [];
+    let next = 0, completed = 0;
+    async function worker() {
+      while (next < jobs.length) {
+        checkActive();
+        const index = next++, job = jobs[index];
         try {
-          if (prevTargetAttr === "_blank") {
-            clickTarget.removeAttribute("target");
-          }
-          clickTarget.click();
-        } finally {
-          if (prevTargetAttr === "_blank" && clickTarget.isConnected) {
-            clickTarget.setAttribute("target", "_blank");
-          }
+          if (job.kind === "main") results[index] = await notebookMainChat(rpc, route, book);
+          else if (job.kind === "chat") results[index] = await readChat(rpc, route, job, book);
+          else results[index] = await readNotebookText(rpc, route, job, book);
+        } catch (err) {
+          checkActive();
+          failed.push({ title: job.title, message: err.message });
         }
-
-        const loadRes = await waitForItemLoaded({
-          beforeUrl,
-          before,
-          expectedHref: target.href
-        });
-        if (state.abortRequested) break;
-
-        if (!loadRes.ok) {
-          console.warn("[NB-Sync] 条目加载超时，跳过上传：", target.title);
-          failed.push({ title: target.title, reason: "页面加载超时" });
-        } else {
-          const itemRoute = parseRoute();
-          if (itemRoute.chatId) {
-            saveChatNotebookEntries([
-              { chatId: itemRoute.chatId, notebookId, notebookTitle, itemTitle: target.title }
-            ]);
-          }
-          const itemPayload = await extractCurrentConversationPayload({
-            notebook,
-            item: target,
-            scopeRoot: loadRes.detailRoot || null,
-            preferNoteDetail: Boolean(loadRes.detailRoot)
-          });
-
-          if (!itemPayload.bodyMd) {
-            console.warn("[NB-Sync] 条目未提取到正文，跳过上传：", target.title);
-            failed.push({ title: target.title, reason: "未提取到有效正文" });
-          } else {
-            pendingUploads.push(await prepareDriveItem(session, itemPayload));
-          }
-        }
-
-        // 返回笔记本列表，多策略重试；若仍失败则先上传已抓到的条目，再明确告知中断位置
-        if (i < initialItems.length - 1 || loadRes.detailRoot || !isOnExactNotebookOverview(notebookId)) {
-          let returned = await returnToNotebookPage(notebookUrl, notebookId, loadRes.detailRoot, 0);
-          if (!returned && !state.abortRequested) {
-            await sleep(400);
-            returned = await returnToNotebookPage(notebookUrl, notebookId, loadRes.detailRoot, 1);
-          }
-          if (!returned && !state.abortRequested) {
-            const remaining = initialItems.length - 1 - i;
-            returnStopReason = `在第 ${i + 1} 条「${target.title}」后未能返回笔记本列表，剩余 ${remaining} 条未抓取`;
-            break;
-          }
-        }
+        if (!state.abortRequested) setSyncingUI(ui, `已读取 ${++completed}/${jobs.length}`, true);
       }
-
-      if (state.abortRequested) {
-        showDoneStatus(ui, "已中止，未上传正文，已写入的图片会保留");
-        return;
-      }
-
-      if (pendingUploads.length === 0) {
-        throw new Error(
-          returnStopReason ||
-            `未成功抓取任何条目（失败 ${failed.length} 条，跳过 ${skipped.length} 条），请点“诊断”查看详情。`
-        );
-      }
-
-      // 4. 批量高速上传（同目录每批最多 8 个独立文件共用 1 次 GAS 请求，大幅提速）
-      const succeeded = await uploadItemsBatchToDrive(
-        session,
-        pendingUploads,
-        (done, total) => {
-          setSyncingUI(ui, `高速上传中 (${done}/${total})...`, true);
-        }
-      );
-
-      if (state.abortRequested && succeeded.length < pendingUploads.length) {
-        showDoneStatus(ui, `已中止，已保存 ${succeeded.length} 条正文`);
-        return;
-      }
-      reportImageResults(session);
-      if (returnStopReason) {
-        throw new Error(`${returnStopReason}（已成功保存前 ${succeeded.length} 条）`);
-      }
-
-      if (failed.length > 0 || skipped.length > 0) {
-        console.warn("[NB-Sync] 部分条目未同步：", { succeeded, failed, skipped });
-        showDoneStatus(
-          ui,
-          `完成：成功 ${succeeded.length}，失败 ${failed.length}，跳过 ${skipped.length}`
-        );
-        alert(
-          `整本同步部分完成：\n` +
-            `成功：${succeeded.length} 条\n` +
-            `失败：${failed.length} 条\n` +
-            `跳过：${skipped.length} 条\n\n` +
-            (failed.length
-              ? `失败条目：\n- ${failed.map((f) => `${f.title}（${f.reason}）`).join("\n- ")}\n`
-              : "") +
-            (skipped.length
-              ? `跳过条目：\n- ${skipped.map((s) => `${s.title}（${s.reason}）`).join("\n- ")}\n`
-              : "")
-        );
-      } else {
-        showDoneStatus(ui, `已保存 ${succeeded.length} 条${session.imageCount ? " · " + session.imageCount + " 张图片" : ""} ✓`);
-      }
-    } catch (err) {
-      showErrorStatus(ui, err.message);
-    } finally {
-      state.isSyncing = false;
-      setTimeout(() => refreshPanel(), 3000);
     }
+    // 中止后等全部任务退出，避免残余请求影响下次点击。
+    const workers = await Promise.allSettled(Array.from({ length: Math.min(jobs.length, 3) }, worker));
+    checkActive();
+    const stopped = workers.find(result => result.status === "rejected");
+    if (stopped) throw stopped.reason;
+    const items = results.filter(Boolean);
+    if (!whole && failed.length) throw new Error(failed[0].message);
+    return { items, failed, notebookTitle: book.notebookTitle };
   }
 
-  async function handleDiagnose() {
+  async function diagnose(selection, route) {
+    const { items, failed, notebookTitle } = selection;
     const cfg = getConfig();
-    const route = parseRoute();
-    const turns = findConversationTurnElements();
-    const items = findNotebookItems();
-    const membership = resolveCurrentNotebookMembership(route);
-    const targetFolderPath = buildTargetFolderPath(membership);
-    const indexedCount = Object.keys(getChatNotebookMap()).length;
-
     let gasVersion = "未配置 Webhook 或 Token";
     if (cfg.gasWebhookUrl && cfg.secretToken) {
       try {
         const result = await postToGas({ action: "version" }, 15000);
-        gasVersion = result.gasVersion ? `v${result.gasVersion}` : "旧部署未返回版本号";
+        gasVersion = result.gasVersion ? "v" + result.gasVersion : "旧部署未返回版本号";
       } catch (err) {
         gasVersion = /Unknown action|Empty content/i.test(err.message)
-          ? "旧部署未返回版本号，请更新 Code.gs 并重新部署"
-          : `检测失败（${err.message}）`;
+          ? "旧部署未返回版本号" : "检测失败（" + err.message + "）";
       }
     }
-    const users = turns.filter(el => detectTurnRole(el) === "user");
+    const summary = items.map(item => {
+      const users = item.turns.filter(t => t.role === "user");
+      const pictures = [...item.images.refs.values()];
+      return {
+        title: item.title, sourceId: item.sourceId, userTurns: users.length,
+        assistantTurns: item.turns.length - users.length, userTexts: users.filter(t => t.hasText).length,
+        uploadedImages: pictures.filter(p => p.kind === "upload").length, images: pictures.length,
+        unavailable: pictures.filter(p => !p.urls.length).length
+      };
+    });
+    const total = field => summary.reduce((n, s) => n + s[field], 0);
     const report = {
-      scriptVersion: SYNC_VERSION,
-      gasVersion,
-      userTurns: users.length,
-      userTexts: users.filter(el => extractUserText(el)).length,
-      uploadedImages: users.reduce((n, el) => n + el.querySelectorAll('img[data-test-id="uploaded-img"]').length, 0),
-      url: location.href,
-      hasWebhookConfigured: Boolean(cfg.gasWebhookUrl),
-      hasTokenConfigured: Boolean(cfg.secretToken),
-      route,
-      membership,
-      targetDir: formatDisplayTargetPath(targetFolderPath),
-      indexedChatCount: indexedCount,
-      detectedTurnsCount: turns.length,
-      detectedTurnTags: Array.from(new Set(turns.map((el) => el.tagName.toLowerCase()))),
-      sampleTurns: turns.slice(0, 6).map((el) => {
-        const p = parseTurnElement(el);
-        const rawLen = (el.innerText || "").trim().length;
-        const item = {
-          tag: el.tagName.toLowerCase(),
-          role: p.rawRole,
-          rawLen,
-          extractedLen: p.text.length,
-          textPreview: p.text.slice(0, 80)
-        };
-        if (rawLen > 0 && p.text.length < rawLen * 0.5) {
-          item.htmlSnippet = (el.innerHTML || "").slice(0, 500);
-        }
-        return item;
-      }),
-      detectedItemsCount: items.length,
-      sampleItems: items.slice(0, 10).map((x) => ({
-        title: x.title,
-        href: x.href,
-        stableId: x.stableId,
-        tag: x.el ? x.el.tagName.toLowerCase() : ""
-      }))
+      scriptVersion: SYNC_VERSION, gasVersion, route, url: location.origin + route.path,
+      targetDir: formatDisplayTargetPath(items[0]?.folderPath || folderFor(notebookTitle)),
+      detectedItemsCount: items.length, userTurns: total("userTurns"), userTexts: total("userTexts"),
+      uploadedImages: total("uploadedImages"), assistantTurns: total("assistantTurns"),
+      images: total("images"), unavailable: total("unavailable"),
+      sampleTurns: items.length === 1 ? items[0].turns.slice(0, 6).map(t => ({
+        role: t.role, extractedLen: t.text.length, textPreview: t.text.replace(items[0].images.pattern, "[图片]").slice(0, 80)
+      })) : [],
+      entries: summary, failed
     };
     console.log("[NB-Sync 诊断报告]", report);
-    alert(
-      `[NB-Sync 页面诊断]\n油猴 v${SYNC_VERSION} / GAS ${gasVersion}\n` +
-        `Webhook / Token: ${report.hasWebhookConfigured ? "已填" : "未填"} / ${
-          report.hasTokenConfigured ? "已填" : "未填"
-        }\n` +
-        `URL: ${location.pathname}\n` +
-        `归属判定: ${
-          membership.inNotebook
-            ? `笔记本「${membership.notebookTitle}」(依据: ${membership.source})`
-            : "独立对话（未归入笔记本）"
-        }\n` +
-        `保存目录: ${report.targetDir}\n` +
-        `本地已索引笔记本对话数: ${indexedCount}\n` +
-        `识别到对话消息数: ${report.detectedTurnsCount}\n` +
-        `用户消息 ${report.userTurns} 条，其中有文字 ${report.userTexts} 条，上传图片 ${report.uploadedImages} 张\n` +
-        `识别到笔记本条目数: ${report.detectedItemsCount}\n` +
-        (report.sampleItems.length
-          ? `前几条标题:\n- ${report.sampleItems.map((i) => i.title).join("\n- ")}\n`
-          : "") +
-        `\n详细信息已输出到浏览器控制台 (F12 -> Console)。`
-    );
+    alert([
+      `油猴 v${SYNC_VERSION} / GAS ${gasVersion}`, "保存目录：" + report.targetDir,
+      `接口读取 ${items.length} 条，失败 ${failed.length} 条`,
+      `用户 ${report.userTurns} 条，其中有文字 ${report.userTexts} 条，Gemini ${report.assistantTurns} 条`,
+      `图片引用 ${report.images} 处，含用户上传 ${report.uploadedImages} 张，缺少地址 ${report.unavailable} 处`,
+      ...failed.slice(0, 5).map(f => f.title + "：" + f.message),
+      "仅检查接口结果，未上传正文或图片。明细见浏览器控制台。"
+    ].join("\n"));
+  }
+
+  async function runSync(ui, mode) {
+    if (state.isSyncing || (mode !== "diagnose" && !ensureConfigured())) return;
+    const route = parseRoute();
+    const whole = mode === "whole" || (mode === "diagnose" && route.notebookId && !selectedItemId(route));
+    state.isSyncing = true;
+    state.abortRequested = false;
+    state.account = route.account || "0";
+    state.controller = new AbortController();
+    setSyncingUI(ui, whole ? "正在读取笔记本目录…" : "正在读取正文…", true);
+    let session;
+    try {
+      const selection = await readSelection(route, whole, ui);
+      checkActive();
+      if (mode === "diagnose") {
+        await diagnose(selection, route);
+        showDoneStatus(ui, "诊断完成");
+        return;
+      }
+      const { items, failed } = selection;
+      if (!items.length) throw new Error(failed[0]?.message || "没有可保存的已完成条目。");
+      session = createDriveSession(items[0].folderPath, ui, whole);
+      const pending = [];
+      for (const item of items) {
+        checkActive();
+        pending.push(await prepareDriveItem(session, item));
+      }
+      checkActive();
+      const names = await uploadItemsBatchToDrive(session, pending,
+        (done, total) => setSyncingUI(ui, `正在保存到 Drive ${done}/${total}`, whole));
+      checkActive();
+      const label = whole ? `${names.length} 条` : names[0] + ".md";
+      const pictures = session.imageCount ? ` · ${session.imageCount} 张图片` : "";
+      showDoneStatus(ui, `已保存 ${label}${pictures}` + (failed.length ? ` · 失败 ${failed.length} 条` : " ✓"));
+      reportImageResults(session);
+      if (failed.length) {
+        alert([`仅完成部分保存，成功 ${names.length} 条，失败 ${failed.length} 条。失败条目未覆盖。`,
+          ...failed.map(f => f.title + "：" + f.message)].join("\n"));
+      }
+    } catch (err) {
+      const count = session?.written || 0;
+      if (state.abortRequested) showDoneStatus(ui, `已中止，已确认保存 ${count} 条正文`);
+      else showErrorStatus(ui, (count ? `已保存 ${count} 条。` : "") + err.message);
+    } finally {
+      state.controller = null;
+      state.isSyncing = false;
+      state.statusUntil = Date.now() + 2200;
+      refreshPanel();
+    }
   }
 
   // ===================== 悬浮按钮 UI =====================
@@ -2915,6 +1483,9 @@
       display: "flex",
       alignItems: "center",
       gap: "8px",
+      maxWidth: "calc(100vw - 40px)",
+      flexWrap: "wrap",
+      justifyContent: "flex-end",
       fontFamily: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
     });
 
@@ -2955,15 +1526,16 @@
     const ui = { panel, btnNotebook, btnChat, btnStatus, btnAbort, btnSettings, btnDiag };
     panel._ui = ui;
 
-    btnNotebook.addEventListener("click", () => handleSyncWholeNotebook(ui));
-    btnChat.addEventListener("click", () => handleSyncCurrentChat(ui));
+    btnNotebook.addEventListener("click", () => runSync(ui, "whole"));
+    btnChat.addEventListener("click", () => runSync(ui, "single"));
     btnAbort.addEventListener("click", () => {
       state.abortRequested = true;
+      state.controller?.abort();
       btnAbort.disabled = true;
       btnAbort.textContent = "中止中...";
     });
     btnSettings.addEventListener("click", openSettingsModal);
-    btnDiag.addEventListener("click", handleDiagnose);
+    btnDiag.addEventListener("click", () => runSync(ui, "diagnose"));
 
     panel.appendChild(btnNotebook);
     panel.appendChild(btnChat);
@@ -3004,94 +1576,36 @@
     if (showAlert) alert("同步失败：" + msg);
   }
 
-  function resolvePanelVisibility({
-    route,
-    turnsCount,
-    notebookItemsCount,
-    hasOpenDetailOverlay,
-    hasNoteDetail,
-    allowedNotebook
-  }) {
-    const isSingleItemRoute = Boolean(route.chatId || route.subItemId || route.hasItemParam);
-    const isSingleDetailView = Boolean(
-      hasOpenDetailOverlay || (hasNoteDetail && notebookItemsCount === 0)
-    );
-    // 即使 URL 仍停留在 /notebook/<id>，详情页也只提供单条保存。
-    const isSingleConversationView = turnsCount > 0 && notebookItemsCount === 0;
-    const isSinglePage = Boolean(isSingleItemRoute || isSingleDetailView || isSingleConversationView);
-    const isNotebookOverview = Boolean(route.notebookId && !isSinglePage);
-
-    return {
-      isSinglePage,
-      isNotebookOverview,
-      showNotebookBtn: Boolean(isNotebookOverview && allowedNotebook),
-      showChatBtn: isSinglePage || turnsCount > 0
-    };
-  }
-
   function refreshPanel() {
     if (state.isSyncing) return;
-
     const route = parseRoute();
+    const { notebookId, chatId } = route;
+    const selected = selectedItemId(route);
+    const known = chatId ? getChatNotebookMap()[chatId] : null;
+    const allowed = notebookAllowed(notebookId || known?.notebookId);
+    const showWhole = !!(allowed && notebookId && !selected);
+    const showSingle = !!(allowed && (route.gemini ? chatId || selected : notebookId));
     const existing = document.getElementById(PANEL_ID);
-
-    const turnsCount = findConversationTurnElements().length;
-    const overlay = findOpenDetailOverlay();
-    const detail = overlay || findVerifiedNoteDetailContainer(getMainContainer());
-    const hasOpenDetailOverlay = Boolean(overlay);
-    const hasNoteDetail = Boolean(detail);
-    selectedNoteEntry(route, detail);
-    const notebookItems =
-      route.notebookId && !route.subItemId && !route.chatId && !route.hasItemParam && !hasOpenDetailOverlay
-        ? findNotebookItems()
-        : [];
-
-    const { isNotebookOverview, showNotebookBtn, showChatBtn } = resolvePanelVisibility({
-      route,
-      turnsCount,
-      notebookItemsCount: notebookItems.length,
-      hasOpenDetailOverlay,
-      hasNoteDetail,
-      allowedNotebook: isNotebookAllowedByTargetIds(route.notebookId)
-    });
-
-    // 在笔记本总览页时自动扫描并索引其条目 chatId -> 笔记本归属
-    if (isNotebookOverview) {
-      const nbTitle = getNotebookTitle(route.notebookId);
-      indexCurrentNotebookItems(route.notebookId, nbTitle);
-    }
-
-    if (!showNotebookBtn && !showChatBtn) {
+    if (!showWhole && !showSingle) {
       if (existing) existing.style.display = "none";
       return;
     }
-
-    const membership = resolveCurrentNotebookMembership(route);
-    const targetFolderPath = buildTargetFolderPath(membership);
-    const targetDirLabel = formatDisplayTargetPath(targetFolderPath);
-
     const ui = getOrCreatePanel();
     ui.panel.style.display = "flex";
-    ui.btnStatus.style.display = "none";
+    ui.btnStatus.style.display = Date.now() < state.statusUntil ? "inline-block" : "none";
     ui.btnAbort.style.display = "none";
     ui.btnSettings.style.display = "inline-block";
     ui.btnDiag.style.display = "inline-block";
-
-    ui.btnNotebook.style.display = showNotebookBtn ? "inline-block" : "none";
-    if (showNotebookBtn) {
-      ui.btnNotebook.title = `将保存到 ${targetDirLabel}`;
-    }
-
-    ui.btnChat.style.display = showChatBtn ? "inline-block" : "none";
-    if (showChatBtn) {
-      const shortBadge = membership.inNotebook
-        ? `Notebook/${membership.notebookTitle.slice(0, 10)}`
-        : "根目录";
-      const isNote = hasOpenDetailOverlay || (hasNoteDetail && (!turnsCount || route.subItemId || route.hasItemParam));
-      ui.btnChat.textContent = `${isNote ? "保存当前笔记" : "保存当前对话"} (${shortBadge})`;
-      ui.btnChat.title = `将保存到 ${targetDirLabel}`;
-    }
+    ui.btnNotebook.style.display = showWhole ? "inline-block" : "none";
+    ui.btnChat.style.display = showSingle ? "inline-block" : "none";
+    const title = notebookId ? notebookName(notebookId) : known?.notebookTitle;
+    const dest = formatDisplayTargetPath(folderFor(title));
+    ui.btnNotebook.title = "通过接口直接读取并保存到 " + dest;
+    ui.btnChat.textContent = selected ? "保存当前条目" : (notebookId && !route.gemini ? "保存主对话" : "保存当前对话");
+    ui.btnChat.title = "保存到 " + dest;
+    ui.btnDiag.title = "只读取并核对当前范围，不保存正文及图片";
   }
 
+  refreshPanel();
   setInterval(refreshPanel, 1000);
 })();
