@@ -2291,7 +2291,7 @@
         allowHidden: attemptIndex > 0
       });
       if (exactLink) {
-        console.log("[NB-Sync] 返回列表：点击笔记本链接");
+        console.log("[NB-Sync] 返回列表：点击精确笔记本链接", exactLink.getAttribute("href"));
         exactLink.click();
         if (await waitReturn(5000)) return true;
       }
@@ -2300,7 +2300,7 @@
       if (!isOnExactNotebookOverview(notebookId)) {
         const backBtn = findBackOrCloseButton(document);
         if (backBtn) {
-          console.log("[NB-Sync] 返回列表：点击返回按钮");
+          console.log("[NB-Sync] 返回列表：点击返回按钮", backBtn.getAttribute("aria-label") || backBtn.textContent);
           backBtn.click();
           if (await waitReturn(4000)) return true;
         }
@@ -2308,12 +2308,12 @@
 
       // 策略 3：调用 history.back()（若中间落到 /app 等过渡页，再退一步）
       if (!isOnExactNotebookOverview(notebookId)) {
-        console.log("[NB-Sync] 返回列表：执行 history.back()");
+        console.log("[NB-Sync] 返回列表：执行 history.back()，当前 URL =", location.href);
         history.back();
         if (await waitReturn(3500)) return true;
 
         if (!isOnExactNotebookOverview(notebookId) && location.href !== startHref) {
-          console.log("[NB-Sync] 返回落到过渡页，再次 history.back()");
+          console.log("[NB-Sync] 返回落到过渡页，再次 history.back()，当前 URL =", location.href);
           history.back();
           if (await waitReturn(3500)) return true;
         }
@@ -2333,7 +2333,7 @@
       if (await waitReturn(5000)) return true;
     }
 
-    console.warn("[NB-Sync] 返回列表未成功");
+    console.warn("[NB-Sync] 返回列表未成功，当前 URL =", location.href, "目标 =", notebookUrl);
     return false;
   }
 
@@ -2385,13 +2385,13 @@
           try {
             const data = JSON.parse(res.responseText);
             if (data.ok) {
-              console.log(`[NB-Sync] GAS 请求成功 (${elapsed}ms)`);
+              console.log(`[NB-Sync] GAS 上传成功 (${elapsed}ms)`, data);
               resolve(data);
             } else {
               reject(new Error(data.error || "GAS 返回未知错误"));
             }
           } catch (_) {
-            console.error(`[NB-Sync] 返回异常 (${elapsed}ms, status=${res.status})`);
+            console.error(`[NB-Sync] 返回异常 (${elapsed}ms, status=${res.status})：`, res.responseText);
             reject(new Error("GAS 返回非 JSON，请检查部署权限、登录态或代理是否放行 script.google.com"));
           }
         },
@@ -2402,8 +2402,8 @@
             )
           );
         },
-        onerror: () => {
-          console.error("[NB-Sync] 网络错误");
+        onerror: (err) => {
+          console.error("[NB-Sync] 网络错误：", err);
           reject(
             new Error(
               "网络请求失败，请检查代理是否覆盖 script.google.com 和 script.googleusercontent.com"
@@ -2448,7 +2448,7 @@
       await send(Array.from(files.keys(), hash => ({ hash })));
     } catch (err) {
       session.oldServer = /Empty content|图片接口不可用/i.test(err.message);
-      console.warn("[NB-Sync] 无法核对图片，保留文字");
+      console.warn("[NB-Sync] 无法核对图片，保留文字", err.message);
       return saved;
     }
     const missing = Array.from(files).filter(([hash]) => !saved.has(hash));
@@ -2464,8 +2464,8 @@
       }
       try {
         await send(batch);
-      } catch {
-        console.warn("[NB-Sync] 部分图片上传失败，继续保存文字");
+      } catch (err) {
+        console.warn("[NB-Sync] 部分图片上传失败，继续保存文字", err.message);
       }
     }
     return saved;
@@ -2495,8 +2495,8 @@
         setSyncingUI(session.ui, `正在保存图片 (${files.size} 张)...`, session.whole);
         saved = await syncImageFiles(session, item.fileName, files);
       }
-    } catch {
-      console.warn("[NB-Sync] 图片处理失败，继续保存文字");
+    } catch (err) {
+      console.warn("[NB-Sync] 图片处理失败，继续保存文字", err.message);
     }
     // 只写入 Drive 已确认存在的相对路径，不把登录链接或 Base64 放进 Markdown。
     const folder = item.fileName.replace(/[ #%()[\]]/g, ch => "%" + ch.charCodeAt(0).toString(16));
@@ -2649,7 +2649,12 @@
       // 2. 分步滚动并累计所有条目（兼容虚拟列表）
       const initialItems = await collectAllNotebookItems();
       indexCurrentNotebookItems(notebookId, notebookTitle);
-      console.log("[NB-Sync] 开始整本同步，条目数", initialItems.length);
+      console.log("[NB-Sync] 开始整本同步：", {
+        notebookTitle,
+        notebookFolderPath,
+        discoveredCount: initialItems.length,
+        items: initialItems.map((it) => ({ title: it.title, href: it.href, stableId: it.stableId }))
+      });
 
       if (initialItems.length === 0 && pendingUploads.length === 0) {
         throw new Error(
@@ -2670,7 +2675,7 @@
 
         const matched = await locateItemOnNotebookPage(target);
         if (!matched) {
-          console.warn("[NB-Sync] 列表中未定位到条目，序号", i + 1);
+          console.warn("[NB-Sync] 列表中未定位到条目：", target.title);
           skipped.push({ title: target.title, reason: "返回后未能定位该条目" });
           continue;
         }
@@ -2699,7 +2704,7 @@
         if (state.abortRequested) break;
 
         if (!loadRes.ok) {
-          console.warn("[NB-Sync] 条目加载超时，跳过上传，序号", i + 1);
+          console.warn("[NB-Sync] 条目加载超时，跳过上传：", target.title);
           failed.push({ title: target.title, reason: "页面加载超时" });
         } else {
           const itemRoute = parseRoute();
@@ -2716,7 +2721,7 @@
           });
 
           if (!itemPayload.bodyMd) {
-            console.warn("[NB-Sync] 条目未提取到正文，跳过上传，序号", i + 1);
+            console.warn("[NB-Sync] 条目未提取到正文，跳过上传：", target.title);
             failed.push({ title: target.title, reason: "未提取到有效正文" });
           } else {
             pendingUploads.push(await prepareDriveItem(session, itemPayload));
@@ -2769,9 +2774,7 @@
       }
 
       if (failed.length > 0 || skipped.length > 0) {
-        console.warn("[NB-Sync] 部分条目未同步", {
-          succeeded: succeeded.length, failed: failed.length, skipped: skipped.length
-        });
+        console.warn("[NB-Sync] 部分条目未同步：", { succeeded, failed, skipped });
         showDoneStatus(
           ui,
           `完成：成功 ${succeeded.length}，失败 ${failed.length}，跳过 ${skipped.length}`
@@ -2805,17 +2808,18 @@
     const turns = findConversationTurnElements();
     const items = findNotebookItems();
     const membership = resolveCurrentNotebookMembership(route);
+    const targetFolderPath = buildTargetFolderPath(membership);
     const indexedCount = Object.keys(getChatNotebookMap()).length;
 
     let gasVersion = "未配置 Webhook 或 Token";
     if (cfg.gasWebhookUrl && cfg.secretToken) {
       try {
         const result = await postToGas({ action: "version" }, 15000);
-        gasVersion = /^\d+(\.\d+)*$/.test(result.gasVersion) ? `v${result.gasVersion}` : "旧部署未返回版本号";
+        gasVersion = result.gasVersion ? `v${result.gasVersion}` : "旧部署未返回版本号";
       } catch (err) {
         gasVersion = /Unknown action|Empty content/i.test(err.message)
           ? "旧部署未返回版本号，请更新 Code.gs 并重新部署"
-          : "检测失败，请检查部署、Token 和网络";
+          : `检测失败（${err.message}）`;
       }
     }
     const users = turns.filter(el => detectTurnRole(el) === "user");
@@ -2825,24 +2829,37 @@
       userTurns: users.length,
       userTexts: users.filter(el => extractUserText(el)).length,
       uploadedImages: users.reduce((n, el) => n + el.querySelectorAll('img[data-test-id="uploaded-img"]').length, 0),
+      url: location.href,
       hasWebhookConfigured: Boolean(cfg.gasWebhookUrl),
       hasTokenConfigured: Boolean(cfg.secretToken),
-      inNotebook: membership.inNotebook,
-      membershipSource: membership.source,
+      route,
+      membership,
+      targetDir: formatDisplayTargetPath(targetFolderPath),
       indexedChatCount: indexedCount,
       detectedTurnsCount: turns.length,
       detectedTurnTags: Array.from(new Set(turns.map((el) => el.tagName.toLowerCase()))),
       sampleTurns: turns.slice(0, 6).map((el) => {
         const p = parseTurnElement(el);
         const rawLen = (el.innerText || "").trim().length;
-        return {
+        const item = {
           tag: el.tagName.toLowerCase(),
           role: p.rawRole,
           rawLen,
-          extractedLen: p.text.length
+          extractedLen: p.text.length,
+          textPreview: p.text.slice(0, 80)
         };
+        if (rawLen > 0 && p.text.length < rawLen * 0.5) {
+          item.htmlSnippet = (el.innerHTML || "").slice(0, 500);
+        }
+        return item;
       }),
-      detectedItemsCount: items.length
+      detectedItemsCount: items.length,
+      sampleItems: items.slice(0, 10).map((x) => ({
+        title: x.title,
+        href: x.href,
+        stableId: x.stableId,
+        tag: x.el ? x.el.tagName.toLowerCase() : ""
+      }))
     };
     console.log("[NB-Sync 诊断报告]", report);
     alert(
@@ -2850,11 +2867,20 @@
         `Webhook / Token: ${report.hasWebhookConfigured ? "已填" : "未填"} / ${
           report.hasTokenConfigured ? "已填" : "未填"
         }\n` +
-        `归属判定: ${membership.inNotebook ? "笔记本" : "独立对话"}（依据: ${membership.source}）\n` +
+        `URL: ${location.pathname}\n` +
+        `归属判定: ${
+          membership.inNotebook
+            ? `笔记本「${membership.notebookTitle}」(依据: ${membership.source})`
+            : "独立对话（未归入笔记本）"
+        }\n` +
+        `保存目录: ${report.targetDir}\n` +
         `本地已索引笔记本对话数: ${indexedCount}\n` +
         `识别到对话消息数: ${report.detectedTurnsCount}\n` +
         `用户消息 ${report.userTurns} 条，其中有文字 ${report.userTexts} 条，上传图片 ${report.uploadedImages} 张\n` +
         `识别到笔记本条目数: ${report.detectedItemsCount}\n` +
+        (report.sampleItems.length
+          ? `前几条标题:\n- ${report.sampleItems.map((i) => i.title).join("\n- ")}\n`
+          : "") +
         `\n详细信息已输出到浏览器控制台 (F12 -> Console)。`
     );
   }
@@ -2974,7 +3000,7 @@
     ui.btnStatus.style.display = "inline-block";
     ui.btnStatus.style.background = "#d93025";
     ui.btnStatus.textContent = "同步失败";
-    console.error("[NB-Sync] 同步失败");
+    console.error("[NB-Sync]", msg);
     if (showAlert) alert("同步失败：" + msg);
   }
 

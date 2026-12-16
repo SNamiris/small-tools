@@ -168,8 +168,9 @@ const cases = {
       assert.match(actual, /GAS 版本：2\.9\n/);
     }),
 
-  "诊断和上传日志不包含对话内容、标题、链接或请求数据": browser => fixture(browser, "/app/sample-id",
-    '<title>样本标题 - Gemini</title><main>' + chat("样本提问", "样本回复") + '</main>',
+  "诊断恢复消息预览、异常 HTML 片段及上传响应": browser => fixture(browser, "/app/sample-id",
+    '<title>样本标题 - Gemini</title><main>' +
+    chat('样本提问<button>这段按钮文字不会被提取为正文</button>', "样本回复") + '</main>',
     async (save, page) => {
       await page.evaluate(() => {
         window.syncLog = [];
@@ -179,9 +180,18 @@ const cases = {
       assert.match(request.content, /样本提问/);
       await page.evaluate(() => document.querySelector("#nb-sync-drive-panel button:last-child").click());
       await page.waitForFunction(() => alerts.length > 0);
-      const log = await page.evaluate(() => JSON.stringify({ alerts, syncLog }));
-      assert.match(log, /NB-Sync 诊断报告/);
-      assert.doesNotMatch(log, /样本标题|样本提问|样本回复|sample-id|example\.invalid|gemini\.google\.com|"token"|"fileId"|htmlSnippet/);
+      const { report, upload, message } = await page.evaluate(() => ({
+        report: syncLog.find(([label]) => label === "[NB-Sync 诊断报告]")[1],
+        upload: syncLog.find(([, data]) => data?.fileId)[1],
+        message: alerts[0]
+      }));
+      assert.equal(report.url, "https://gemini.google.com/app/sample-id");
+      assert.equal(report.route.chatId, "sample-id");
+      assert.equal(report.sampleTurns[0].textPreview, "样本提问");
+      assert.match(report.sampleTurns[0].htmlSnippet, /<button>/);
+      assert.equal(report.sampleTurns[1].textPreview, "样本回复");
+      assert.equal(upload.fileName, "样本标题.md");
+      assert.ok(message.includes(report.targetDir));
     }),
 
   "诊断显示实际部署版本，不写入 Drive，旧版也能识别": browser => fixture(browser, "/app/diagnose",
