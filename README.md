@@ -6,3 +6,4 @@
 | --- | --- |
 | [B 站字幕提取器](./billbill字幕提取/bilibili-subtitle-extractor.user.js) | 提取 B 站视频字幕，支持导出 SRT、TXT 和 JSON。 |
 | [模型站预览与简介下载器](./model-site-preview-downloader/model-site-preview-downloader.user.js) | 保存模之屋（Aplaybox）、BowlRoll 和 BOOTH 的模型预览与简介。 |
+| [Windows Codex CLI 运行时启动器](./T3-Codex-Runtime/README.md) | 为 npm 版 Codex CLI 和 T3 Code 选择可执行的本地运行时，解决 `node_repl` 和 `cua_repl` 启动时的访问被拒绝问题。 |
