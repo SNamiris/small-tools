@@ -1,5 +1,7 @@
 import { currentRun, MIN_SPAN, SpeedSampler, timestamp } from './speed.js'
 import { createRoundIndex, collectSession } from './round-index.js'
+import { withDshUsage } from './stats.js'
+import { resolveDsh } from './dsh.js'
 
 const gauge = 'M2.8 18a10 10 0 1 1 18.4 0M12 14l5-6M3 18h18'
 const number = new Intl.NumberFormat('zh-CN')
@@ -85,7 +87,7 @@ export function displaySpeed(round, reading) {
   }
 }
 
-export function createMeter(React, useThread, getActiveRun, changedIndex) {
+export function createMeter(React, useThread, getActiveRun, changedIndex, readDsh) {
   const { createElement: h, useEffect, useLayoutEffect, useMemo, useRef, useState } = React
   // Cache only a count keyed by each immutable completed message. Opening the
   // session pane again doesn't require tokenizing the entire history again.
@@ -210,6 +212,9 @@ export function createMeter(React, useThread, getActiveRun, changedIndex) {
     }
     if (session) notes.push('已载入 ' + stats.rounds + ' 轮，计速 ' + stats.speedSamples +
       ' 轮，完整用量 ' + stats.covered + ' 轮。')
+    if (stats.dshLoading) notes.push('正在读取本机 DSH 用量…')
+    if (stats.dshSteps) notes.push('DSH 本地记录补齐了 ' + stats.dshSteps + ' 次模型调用的用量。')
+    if (stats.dshMissing) notes.push((session ? stats.dshMissing + ' 轮' : '本轮') + '缺少可核对的 DSH 用量。')
     if (decode) notes.push(decode.source === 'provider' ? '上报输出已扣除已知推理量。' :
       decode.source === 'mixed' ? '合并上报和本地分词样本。' : '计速正文按本地分词估算。')
     notes.push('仅按正文输出区间估速，跳过工具和等待。完整用量另计。')
@@ -275,7 +280,28 @@ export function createMeter(React, useThread, getActiveRun, changedIndex) {
     if (result?.history === history && result.countText === countText) return result.stats
   }
 
-  return function TokenSpeed({ environmentId, threadId }) {
+  function useDsh(stats, ref, cwd) {
+    const cache = useMemo(() => new Map(), [ref])
+    const [result, setResult] = useState(null)
+    const plans = readDsh && ref && stats?.dsh?.length ? stats.dsh : null
+    useEffect(() => {
+      if (!plans) return
+      const controller = new AbortController()
+      const { signal } = controller
+      resolveDsh(plans, cache, readDsh, { ...ref, cwd }, signal).then(matches => {
+        if (!signal.aborted) setResult({ plans, matches })
+      }, () => {
+        if (!signal.aborted) setResult({ plans, matches: new Map() })
+      })
+      return () => controller.abort()
+    }, [plans, cache, ref, cwd])
+    return useMemo(() => {
+      if (!plans) return stats
+      return result?.plans === plans ? withDshUsage(stats, result.matches) : { ...stats, dshLoading: true }
+    }, [stats, plans, result])
+  }
+
+  return function TokenSpeed({ environmentId, threadId, cwd }) {
     const ref = useMemo(() => threadId ? { environmentId, threadId } : null, [environmentId, threadId])
     const projection = useThread(ref)?.projection
     const index = useMemo(() => createRoundIndex(changedIndex), [ref])
@@ -317,8 +343,9 @@ export function createMeter(React, useThread, getActiveRun, changedIndex) {
     const previous = open && history?.runs.findLast(s => s.id !== run?.id)
     const activeView = view === 'previous' && !previous ? 'current' : view
     const session = useSession(index, history, encoder?.count, open && activeView === 'session')
-    const stats = activeView === 'session' ? session : activeView === 'previous'
+    const selected = activeView === 'session' ? session : activeView === 'previous'
       ? index.get(previous, encoder?.count) : round
+    const stats = useDsh(open ? selected : null, ref, cwd)
     function selector(key, label) {
       return h('button', { type: 'button', 'aria-pressed': activeView === key, onClick: () => setView(key) }, label)
     }

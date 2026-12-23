@@ -1,4 +1,5 @@
 import { timestamp, MIN_SPAN, overlapsPause } from './speed.js'
+import { dshTarget } from './dsh.js'
 
 const running = new Set(['starting', 'preparing', 'running', 'waiting'])
 const tools = new Set(['tool_call', 'command_execution', 'dynamic_tool', 'web_search', 'file_search', 'file_change'])
@@ -27,12 +28,23 @@ function nativeUsage(record) {
   const byAttempt = new Set(turns.map(t => t.runAttemptId))
   if (attempts.some(a => !byAttempt.has(a.id) || (a.providerTurnId &&
       !turns.some(t => t.runAttemptId === a.id && t.id === a.providerTurnId)))) return null
-  const segments = []
+  const segments = [], targets = []
   for (const turn of turns) {
     const u = turn.turnTokenUsage
-    if (turn.status !== 'completed' || turn.promptDropped || u?.usageScope !== 'main_agent' ||
-        u.usageStatus !== 'complete' || u.localCommand) return null
-    segments.push(u)
+    if (turn.status !== 'completed' || turn.promptDropped || u?.localCommand ||
+        (u && u.usageScope !== 'main_agent')) return null
+    if (u?.usageStatus === 'complete') segments.push(u)
+    else {
+      const target = dshTarget(turn, attempts.find(a => a.id === turn.runAttemptId))
+      if (!target || targets.some(t => t.sessionId === target.sessionId && t.turn === target.turn)) return null
+      targets.push(target)
+    }
+  }
+  if (targets.length) {
+    // A continuation can span providers. Keep the entire round out of the
+    // total until every missing segment has been accounted for.
+    record.dsh = [{ segments, targets }]
+    return null
   }
   const total = combine(segments)
   return total?.outputTokens > 0 ? total : null
@@ -234,7 +246,7 @@ export function roundStats(record, now = Date.now(), countText) {
   const wallRate = usage && elapsed >= MIN_SPAN ? usage.outputTokens * 1000 / elapsed : null
   return {
     id: run.id, active, status: run.status, elapsed, rate, wallRate, decode, usage, segments: turns.length,
-    model: turns.at(-1)?.model ?? run.modelSelection?.model,
+    model: turns.at(-1)?.model ?? run.modelSelection?.model, dsh: record.dsh,
     firstMs: latency(first), textMs: latency(firstText), skipped, ...durations,
   }
 }
@@ -266,5 +278,28 @@ export function sessionStats(rounds) {
     toolCount: sum(finished, 'toolCount'), incomplete: timed.length !== finished.length || timed.some(r => r.incomplete),
     decode, rate: decode ? decode.tokens * 1000 / decode.ms : null,
     usage, skipped, incompleteCount: sum(finished, 'incompleteCount'),
+    dsh: finished.flatMap(r => r.dsh ?? []),
+  }
+}
+
+// Enrich the open panel only. DSH output includes tools and potentially
+// hidden reasoning, so it must never feed the visible-text speed sampler.
+export function withDshUsage(stats, matches) {
+  const usages = stats.usage ? [stats.usage] : []
+  let added = 0, steps = 0
+  for (const { segments, targets } of stats.dsh) {
+    const rows = targets.map(target => matches.get(target))
+    if (rows.some(row => !row)) continue
+    const usage = combine([...segments, ...rows.map(row => row.usage)])
+    if (!usage?.outputTokens) continue
+    usages.push(usage)
+    added++
+    steps += sum(rows, 'steps')
+  }
+  const usage = combine(usages)
+  return {
+    ...stats, usage, dshSteps: steps, dshMissing: stats.dsh.length - added,
+    ...(stats.rounds != null ? { covered: stats.covered + added } :
+      { wallRate: usage && stats.elapsed >= MIN_SPAN ? usage.outputTokens * 1000 / stats.elapsed : null }),
   }
 }

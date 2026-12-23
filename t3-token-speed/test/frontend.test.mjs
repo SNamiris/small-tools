@@ -2,11 +2,26 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { test } from 'node:test'
+import { zstdCompressSync } from 'node:zlib'
 import { chromium } from 'playwright-core'
 
 const root = resolve(import.meta.dirname, '../frontend')
 const chat = 'ChatView-VAnpY6qP.js'
-const base = 'https://offline.test'
+// Intercept even worker fetches. The DSH reader only accepts a loopback host.
+const base = 'http://127.0.0.1:38297'
+const sessionId = '00000000-0000-4000-8000-000000000001'
+
+function logFixture() {
+  const records = [{ type: 'session', version: 4, id: sessionId }]
+  for (const turn of [1, 2]) {
+    const data = { turn, step: 1 }
+    const usage = { inputTokens: 100, cacheReadTokens: 800, outputTokens: 100 * turn }
+    records.push({ type: 'turn/start', time: turn * 10000, data }, { type: 'step/start', data },
+      { type: 'assistant/message', data: { ...data, usage } }, { type: 'step/end', data },
+      { type: 'turn/end', time: turn * 10000 + 5000, data: { ...data, reason: { kind: 'completed' } } })
+  }
+  return zstdCompressSync(records.map((row, i) => JSON.stringify({ ...row, seq: i - 1 })).join('\n'))
+}
 const browserPath = [
   process.env.CHROME_PATH, 'C:/Program Files/Google/Chrome/Application/chrome.exe',
   'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
@@ -32,13 +47,18 @@ test('Bundled T3 composer supports local streaming, pause, completion and thread
     <link rel="stylesheet" href="/assets/ownerWindow-BdcWbgDd.css">
     ${styles}</head><body>
     <div id="root"></div></body></html>`
-  await page.route('**/*', async route => {
+  let downloads = 0
+  await page.context().route('**/*', async route => {
     const url = new URL(route.request().url())
     if (url.origin !== base) return route.abort()
+    if (url.pathname === '/api/assets/test/session.v4.jsonl.zstd') {
+      downloads++
+      return route.fulfill({ contentType: 'application/octet-stream', body: logFixture() })
+    }
     if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: fixture })
     const file = join(root, decodeURIComponent(url.pathname))
     if (url.searchParams.has('v')) versioned.add(url.pathname.split('/').at(-1))
-    if (preview && /^\/assets\/local-speed\/(meter\.css|(?:meter|stats|speed|round-index)\.js)$/.test(url.pathname)) {
+    if (preview && /^\/assets\/local-speed\/(meter\.css|(?:meter|stats|speed|round-index|dsh)\.js)$/.test(url.pathname)) {
       return route.fulfill({ path: join(root, '../src', url.pathname.split('/').at(-1)) })
     }
     if (!file.startsWith(root + sep) || !existsSync(file)) return route.abort()
@@ -48,11 +68,12 @@ test('Bundled T3 composer supports local streaming, pause, completion and thread
     }
     if (!file.endsWith(chat)) return route.fulfill({ path: file })
     let source = readFileSync(file, 'utf8')
-    assert(source.includes('(0,$.jsx)(LocalTokenSpeed,{environmentId:a,threadId:y}'))
-    assert(source.includes('makeLocalMeter(Z,useSpeedThread,la,localSpeedChangedIndex)'))
+    assert(source.includes('(0,$.jsx)(LocalTokenSpeed,{environmentId:a,threadId:y,cwd:ge}'))
+    assert(source.includes('makeLocalMeter(Z,useSpeedThread,la,localSpeedChangedIndex,readLocalDsh)'))
     const probe = [
       'export {LocalTokenSpeed};',
-      'export const TestMeter = makeLocalMeter(Z, ref => ref ? globalThis.states[ref.threadId] : null,la,localSpeedChangedIndex);',
+      'const testRead = makeDshReader((...args) => globalThis.testQuery(...args), () => ({httpBaseUrl: location.origin}));',
+      'export const TestMeter = makeLocalMeter(Z, ref => ref ? globalThis.states[ref.threadId] : null,la,localSpeedChangedIndex,testRead);',
     ].join('\n')
     await route.fulfill({ contentType: 'text/javascript', body: source + '\n' + probe })
   })
@@ -223,6 +244,44 @@ test('Bundled T3 composer supports local streaming, pause, completion and thread
     await page.screenshot({ path: process.env.T3_TEST_SCREENSHOT.replace('.png', '-dark.png') })
   }
   if (!preview) assert.deepEqual(versioned, new Set([chat, 'ownerWindow-C16ireSR.js', 'meter.css',
-    'meter.js', 'speed.js', 'stats.js', 'round-index.js']))
+    'meter.js', 'speed.js', 'stats.js', 'round-index.js', 'dsh.js']))
+  await page.keyboard.press('Escape')
+  await panel.waitFor({ state: 'hidden' })
+  await page.evaluate(id => {
+    window.desktopBridge = { getHostEnvironmentId: async () => 'fixture' }
+    window.reads = 0
+    window.testQuery = async method => {
+      if (method === 'assetsCreateUrl') return { relativeUrl: '/api/assets/test/session.v4.jsonl.zstd' }
+      window.reads++
+      return { contents: JSON.stringify({ record: {
+        identity: { formatVersion: 4, cwd: 'C:/test', isSeeded: false, inheritedEventCount: 0 },
+        rows: { turnBoundary: { val: { lastTurn: 2 } } },
+      } }) }
+    }
+    const p = window.states.two.projection
+    window.states.two = { projection: { ...p,
+      runs: p.runs.map((r, i) => ({ ...r, startedAt: (i + 1) * 10000, completedAt: (i + 1) * 10000 + 5000 })),
+      attempts: p.attempts.map(a => ({ ...a, providerInstanceId: 'acpRegistry_deepseekharness', nativeThreadId: id })),
+      providerTurns: p.providerTurns.map((t, i) => ({ ...t, startedAt: (2 - i) * 10000, completedAt: (2 - i) * 10000 + 5000,
+        nativeTurnRef: { driver: 'acpRegistry', nativeId: id + ':turn:' + (2 - i) },
+        turnTokenUsage: { usageScope: 'main_agent', usageStatus: 'unavailable' } })),
+      turnItems: p.turnItems.filter(t => t.type === 'assistant_message' && t.id !== 'answer2')
+        .map(t => ({ ...t, startedAt: t.id === 'older' ? 14999 : 24999, completedAt: t.id === 'older' ? 15000 : 25000 })),
+    } }
+    window.renderSample()
+  }, sessionId)
+  await page.locator('.t3-local-speed[title^="正文不足 300 毫秒"]').waitFor()
+  assert.equal(await page.evaluate(() => window.reads), 0)
+  await meter.click()
+  await panel.getByText('1.1k tokens', { exact: true }).waitFor()
+  assert.match(await panel.innerText(), /正文不足 300 毫秒/)
+  assert.match(await panel.innerText(), /DSH 本地记录补齐了 1 次模型调用/)
+  await panel.getByRole('button', { name: '上一轮' }).click()
+  await panel.getByText('1k tokens', { exact: true }).waitFor()
+  await panel.getByRole('button', { name: '会话' }).click()
+  await panel.getByText('2.1k tokens', { exact: true }).waitFor()
+  assert.match(await panel.innerText(), /计速 0 轮，完整用量 2 轮/)
+  assert.equal(await page.evaluate(() => window.reads), 1)
+  assert.equal(downloads, 1)
   assert.deepEqual(errors, [])
 })

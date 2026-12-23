@@ -26,17 +26,32 @@ function integrate(text) {
   // ov subscribes to the full stream, unlike the quiet hook used by ChatView.
   const imports = [
     'import {ov as useSpeedThread} from "./PierreEntryIcon-CBgEP0BP.js";',
-    'import {localSpeedChangedIndex} from "./ownerWindow-C16ireSR.js";',
+    'import {localSpeedChangedIndex,UO as speedQuery,Ga as speedRuntime,wj as speedMethods} from "./ownerWindow-C16ireSR.js";',
     'import {createMeter as makeLocalMeter} from "./local-speed/meter.js";',
+    'import {createDshReader as makeDshReader} from "./local-speed/dsh.js";',
   ].join('\n')
   // Keep the footer's flexible, right-aligned controls host intact. Only this
   // instance of Zd sits beside send/voice. T3 also uses Zd in the resting UI.
   const controls = '(0,$.jsx)(`div`,{ref:Us,"data-chat-composer-controls":`footer`,'
     + '"data-chat-composer-footer-controls":`true`,className:Zl(`relative flex min-w-0 flex-1 items-center justify-end gap-0.5`),'
-  const meter = '(0,$.jsx)(LocalTokenSpeed,{environmentId:a,threadId:y},JSON.stringify([a,y]))'
+  assert(text.includes('oy.readFile({environmentId:a,input:{cwd:ge,relativePath:t.skill.path}})'))
+  const meter = '(0,$.jsx)(LocalTokenSpeed,{environmentId:a,threadId:y,cwd:ge},JSON.stringify([a,y]))'
   const body = patchOnce(text, controls + 'children:Zd})',
     controls.replace('$.jsx', '$.jsxs') + 'children:[' + meter + ',Zd]})')
-  return imports + '\n' + body + '\nconst LocalTokenSpeed=makeLocalMeter(Z,useSpeedThread,la,localSpeedChangedIndex);\n'
+  // Use T3's environment query runtime without seeding its workspace file
+  // cache with DSH metadata. Queries expire as soon as the reader detaches.
+  return imports + '\n' + body + `
+const localSpeedQueries = new Map()
+const readLocalDsh = makeDshReader(async (method, environmentId, input, signal) => {
+  if (!localSpeedQueries.has(method)) localSpeedQueries.set(method, speedQuery(speedRuntime, {
+    label: 'local-speed:' + method, tag: speedMethods[method], staleTimeMs: 0, idleTtlMs: 0,
+  }))
+  const atom = localSpeedQueries.get(method)({environmentId, input})
+  const result = await kc(tl, atom, {signal, refresh: true, reportFailure: false, reportDefect: false})
+  return result._tag === 'Success' ? result.value : null
+}, Dt)
+const LocalTokenSpeed=makeLocalMeter(Z,useSpeedThread,la,localSpeedChangedIndex,readLocalDsh);
+`
 }
 
 // T3 0.1.17 already records single-slot replacements in a private WeakMap
@@ -104,13 +119,25 @@ const files = bundledClient()
 files.set(owner, Buffer.from(exposeChanges(files.get(owner).toString())))
 files.set(chat, Buffer.from(integrate(files.get(chat).toString())))
 const local = 'assets/local-speed/'
-const components = ['meter.css', 'meter.js', 'speed.js', 'stats.js', 'round-index.js']
+const components = ['meter.css', 'meter.js', 'speed.js', 'stats.js', 'round-index.js', 'dsh.js']
 for (const filename of components) {
   files.set(local + filename, readFileSync(join(root, 'src', filename)))
 }
 // T3 serves all local builds at the same origin. Version our resources before
 // Vite loads the first module so a reload cannot reuse an older meter.
 const versioned = path => '/' + path + '?v=' + hash(files.get(path)).slice(0, 16)
+// Module workers do not inherit the page's import map.
+const zstd = join(root, 'node_modules', 'fzstd')
+files.set(local + 'fzstd.js', readFileSync(join(zstd, 'esm/index.mjs')))
+files.set(local + 'fzstd-LICENSE', readFileSync(join(zstd, 'LICENSE')))
+for (const [filename, spec, dependency] of [
+  ['dsh-log.js', 'fzstd', 'fzstd.js'],
+  ['dsh-worker.js', './dsh-log.js', 'dsh-log.js'],
+  ['dsh.js', './dsh-worker.js', 'dsh-worker.js'],
+]) {
+  const source = readFileSync(join(root, 'src', filename), 'utf8')
+  files.set(local + filename, Buffer.from(patchOnce(source, "'" + spec + "'", "'" + versioned(local + dependency) + "'")))
+}
 const imports = Object.fromEntries([chat, owner, ...components.filter(f => f.endsWith('.js')).map(f => local + f)]
   .map(path => ['/' + path, versioned(path)]))
 const head = [

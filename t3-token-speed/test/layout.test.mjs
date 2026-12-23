@@ -18,7 +18,7 @@ function footerFixture(source) {
     const TestMeter = makeLocalMeter(Z, () => globalThis.sample, la);
     export function Footer({Zd, buttons, Wa}) {
       const {attachControls: Us} = Uk(null, true);
-      const a = "test", y = "thread", LocalTokenSpeed = TestMeter;
+      const a = "test", y = "thread", ge = "fixture", LocalTokenSpeed = TestMeter;
       return ${source.slice(start, end)}buttons]});
     }
     export { Hk as measure };
