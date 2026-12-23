@@ -214,5 +214,7 @@ test('Unavailable readings explain filtering, streaming and tokenizer states', (
   assert.match(displaySpeed(null, { reason: 'warming' }).status, /采集/)
   assert.match(displaySpeed({ active: true, pending: 'tool' }).status, /执行工具/)
   assert.match(displaySpeed({ active: true, pending: 'wait' }).status, /审批/)
+  const prior = displaySpeed({ active: true, pending: 'tool' }, { rate: 33, live: false })
+  assert.match(prior.title, /单段解码均速 ≈33.0 tok\/s\n正在执行工具/)
   assert.match(displaySpeed(null).status, /等待回复正文/)
 })

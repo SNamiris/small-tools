@@ -9,10 +9,11 @@ const out = join(root, 'frontend')
 const archive = join(process.env.LOCALAPPDATA, 'Programs', 't3code', 'resources', 'server.asar')
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
 const chat = 'assets/ChatView-VAnpY6qP.js'
+const owner = 'assets/ownerWindow-C16ireSR.js'
 const expected = {
   [chat]: '4a36e95ab4e2130ce0a55445a0d559c6f62d2652a208271e0f01003ff017b669',
   'assets/PierreEntryIcon-CBgEP0BP.js': 'efade9b33e0d8c60c1b8dd7b74d8eb1a993db970c1d9081b885a4737df83e45a',
-  'assets/ownerWindow-C16ireSR.js': 'a93ba132454994fcf790c97264c20a5bb869f65d534e8d6b89cba8c4c80bfa95',
+  [owner]: 'a93ba132454994fcf790c97264c20a5bb869f65d534e8d6b89cba8c4c80bfa95',
 }
 
 function patchOnce(text, match, replacement) {
@@ -25,6 +26,7 @@ function integrate(text) {
   // ov subscribes to the full stream, unlike the quiet hook used by ChatView.
   const imports = [
     'import {ov as useSpeedThread} from "./PierreEntryIcon-CBgEP0BP.js";',
+    'import {localSpeedChangedIndex} from "./ownerWindow-C16ireSR.js";',
     'import {createMeter as makeLocalMeter} from "./local-speed/meter.js";',
   ].join('\n')
   // Keep the footer's flexible, right-aligned controls host intact. Only this
@@ -34,7 +36,29 @@ function integrate(text) {
   const meter = '(0,$.jsx)(LocalTokenSpeed,{environmentId:a,threadId:y},JSON.stringify([a,y]))'
   const body = patchOnce(text, controls + 'children:Zd})',
     controls.replace('$.jsx', '$.jsxs') + 'children:[' + meter + ',Zd]})')
-  return imports + '\n' + body + '\nconst LocalTokenSpeed=makeLocalMeter(Z,useSpeedThread,la);\n'
+  return imports + '\n' + body + '\nconst LocalTokenSpeed=makeLocalMeter(Z,useSpeedThread,la,localSpeedChangedIndex);\n'
+}
+
+// T3 0.1.17 already records single-slot replacements in a private WeakMap
+// (pz). Its consumers assume both slots exist, so keep appends separate.
+function exposeChanges(source) {
+  assert(source.includes('function pz(e,t){return fz.get(e)?.get(t)}'))
+  const rows = patchOnce(source, '[...e,t]:hz(e,n,t)', 'localSpeedAppend(e,t):hz(e,n,t)')
+  const items = patchOnce(rows, '[...e.turnItems,n]:hz(e.turnItems,o,n)',
+    'localSpeedAppend(e.turnItems,n):hz(e.turnItems,o,n)')
+  return items + `
+var localSpeedParents;
+function localSpeedAppend(before, item) {
+  const next = [...before, item]
+  localSpeedParents ??= new WeakMap()
+  localSpeedParents.set(next, new WeakRef(before))
+  return next
+}
+export function localSpeedChangedIndex(before, after) {
+  if (before.length === after.length) return pz(before, after)
+  if (localSpeedParents?.get(after)?.deref() === before) return before.length
+}
+`
 }
 
 // Read only the bundled web app, never Electron main/preload or local user data.
@@ -77,15 +101,17 @@ function bundledClient() {
 }
 
 const files = bundledClient()
+files.set(owner, Buffer.from(exposeChanges(files.get(owner).toString())))
 files.set(chat, Buffer.from(integrate(files.get(chat).toString())))
 const local = 'assets/local-speed/'
-for (const filename of ['meter.css', 'meter.js', 'speed.js', 'stats.js']) {
+const components = ['meter.css', 'meter.js', 'speed.js', 'stats.js', 'round-index.js']
+for (const filename of components) {
   files.set(local + filename, readFileSync(join(root, 'src', filename)))
 }
 // T3 serves all local builds at the same origin. Version our resources before
 // Vite loads the first module so a reload cannot reuse an older meter.
 const versioned = path => '/' + path + '?v=' + hash(files.get(path)).slice(0, 16)
-const imports = Object.fromEntries([chat, local + 'meter.js', local + 'speed.js', local + 'stats.js']
+const imports = Object.fromEntries([chat, owner, ...components.filter(f => f.endsWith('.js')).map(f => local + f)]
   .map(path => ['/' + path, versioned(path)]))
 const head = [
   '<head>',

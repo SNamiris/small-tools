@@ -38,21 +38,34 @@ test('Bundled T3 composer supports local streaming, pause, completion and thread
     if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: fixture })
     const file = join(root, decodeURIComponent(url.pathname))
     if (url.searchParams.has('v')) versioned.add(url.pathname.split('/').at(-1))
-    if (preview && /^\/assets\/local-speed\/(meter\.css|(?:meter|stats|speed)\.js)$/.test(url.pathname)) {
+    if (preview && /^\/assets\/local-speed\/(meter\.css|(?:meter|stats|speed|round-index)\.js)$/.test(url.pathname)) {
       return route.fulfill({ path: join(root, '../src', url.pathname.split('/').at(-1)) })
     }
     if (!file.startsWith(root + sep) || !existsSync(file)) return route.abort()
+    if (file.endsWith('ownerWindow-C16ireSR.js')) {
+      return route.fulfill({ contentType: 'text/javascript', body:
+        readFileSync(file, 'utf8') + '\nexport {gz as testPut, pz as testOriginalHint};' })
+    }
     if (!file.endsWith(chat)) return route.fulfill({ path: file })
     let source = readFileSync(file, 'utf8')
     assert(source.includes('(0,$.jsx)(LocalTokenSpeed,{environmentId:a,threadId:y}'))
-    assert(source.includes('makeLocalMeter(Z,useSpeedThread,la)'))
+    assert(source.includes('makeLocalMeter(Z,useSpeedThread,la,localSpeedChangedIndex)'))
     const probe = [
       'export {LocalTokenSpeed};',
-      'export const TestMeter = makeLocalMeter(Z, ref => ref ? globalThis.states[ref.threadId] : null,la);',
+      'export const TestMeter = makeLocalMeter(Z, ref => ref ? globalThis.states[ref.threadId] : null,la,localSpeedChangedIndex);',
     ].join('\n')
     await route.fulfill({ contentType: 'text/javascript', body: source + '\n' + probe })
   })
   await page.goto(base)
+  const hints = await page.evaluate(async () => {
+    const {testPut, testOriginalHint, localSpeedChangedIndex} = await import('/assets/ownerWindow-C16ireSR.js')
+    const first = [{ id: 'before' }]
+    const second = testPut(first, { id: 'before', value: 1 })
+    const third = testPut(second, { id: 'new' })
+    return [localSpeedChangedIndex(first, second), localSpeedChangedIndex(second, third),
+      localSpeedChangedIndex(first, third), testOriginalHint(second, third)]
+  })
+  assert.deepEqual(hints, [0, 1, undefined, undefined])
   await page.evaluate(async chat => {
     const owner = await import('/assets/ownerWindow-C16ireSR.js')
     const h = owner.DH().createElement
@@ -88,13 +101,14 @@ test('Bundled T3 composer supports local streaming, pause, completion and thread
         }
       }
       window.states[id] = { projection }
-      root.render(h('div', { 'data-chat-composer-actions': 'right',
+      window.renderSample = () => root.render(h('div', { 'data-chat-composer-actions': 'right',
         className: 'relative flex min-w-0 flex-1 flex-nowrap items-center justify-end gap-2' },
         h('div', { 'data-chat-composer-controls': 'footer',
           className: 'relative flex min-w-0 flex-1 items-center justify-end gap-0.5' },
           h(TestMeter, { environmentId: 'fixture', threadId: id }),
           h('button', null, 'GPT · Ultra')),
         h('button', { style: { width: 32, height: 32 } }, '↑')))
+      window.renderSample()
     }
   }, chat)
   const meter = page.locator('.t3-local-speed')
@@ -191,8 +205,12 @@ test('Bundled T3 composer supports local streaming, pause, completion and thread
   await page.evaluate(() => {
     document.documentElement.classList.add('dark')
     const p = window.states.two.projection
-    p.providerTurns.find(t => t.id === 'oldTurn').turnTokenUsage = { usageStatus: 'unavailable' }
-    Object.assign(p.turnItems.find(t => t.id === 'older'), { startedAt: 0, completedAt: 1000 })
+    window.states.two = { projection: { ...p,
+      providerTurns: p.providerTurns.map(t => t.id !== 'oldTurn' ? t :
+        { ...t, turnTokenUsage: { usageStatus: 'unavailable' } }),
+      turnItems: p.turnItems.map(t => t.id !== 'older' ? t : { ...t, startedAt: 0, completedAt: 1000 }),
+    } }
+    window.renderSample()
   })
   await page.setViewportSize({ width: 780, height: 550 })
   await meter.click()
@@ -204,6 +222,7 @@ test('Bundled T3 composer supports local streaming, pause, completion and thread
   if (process.env.T3_TEST_SCREENSHOT) {
     await page.screenshot({ path: process.env.T3_TEST_SCREENSHOT.replace('.png', '-dark.png') })
   }
-  if (!preview) assert.deepEqual(versioned, new Set([chat, 'meter.css', 'meter.js', 'speed.js', 'stats.js']))
+  if (!preview) assert.deepEqual(versioned, new Set([chat, 'ownerWindow-C16ireSR.js', 'meter.css',
+    'meter.js', 'speed.js', 'stats.js', 'round-index.js']))
   assert.deepEqual(errors, [])
 })

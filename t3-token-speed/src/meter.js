@@ -1,5 +1,5 @@
-import { currentRun, latestReply, MIN_SPAN, SpeedSampler, timestamp } from './speed.js'
-import { indexRounds, roundStats, sessionStats } from './stats.js'
+import { currentRun, MIN_SPAN, SpeedSampler, timestamp } from './speed.js'
+import { createRoundIndex, collectSession } from './round-index.js'
 
 const gauge = 'M2.8 18a10 10 0 1 1 18.4 0M12 14l5-6M3 18h18'
 const number = new Intl.NumberFormat('zh-CN')
@@ -35,15 +35,19 @@ const reasons = {
   warming: '正在采集正文样本', noGrowth: '未检测到新增 token',
 }
 
+function pendingLabel(round) {
+  if (round?.active && round.pending) return round.pending === 'wait' ? '等待审批或输入' : '正在执行工具'
+}
+
 function speedStatus(round, reading) {
   if (round?.decode) return '正文解码均速'
   if (reading?.error) return reasons.tokenizer
-  if (reading?.paused) return '等待下一段正文'
+  if (reading?.paused) return pendingLabel(round) ?? '等待下一段正文'
   if (reading?.rate != null) {
     if (reading.live) return '实时解码速度'
     return reading.partial ? '已观测片段解码速度' : '单段解码均速'
   }
-  if (round?.active && round.pending) return round.pending === 'wait' ? '等待审批或输入' : '正在执行工具'
+  if (pendingLabel(round)) return pendingLabel(round)
   const issue = reading?.reason ?? Object.keys(round?.skipped ?? {})[0]
   if (issue) return reasons[issue]
   return round && !round.active ? '本轮没有可计时的正文' : '等待回复正文'
@@ -72,6 +76,7 @@ export function displaySpeed(round, reading) {
     lines.push((reading.live ? '正文已输出 ' : '正文总量 ') + count(reading.tokens) + ' tokens')
   }
   if (round?.textMs != null) lines.push('首字延迟 ' + approx(round.textMs))
+  if (rate != null && !live && pendingLabel(round)) lines.push(pendingLabel(round))
   const explanation = (native ? '采用上报输出扣除已知推理量。' : '按本地 o200k_base 分词。') +
     '仅按正文输出区间估速，排除工具和段间等待。'
   return {
@@ -80,7 +85,7 @@ export function displaySpeed(round, reading) {
   }
 }
 
-export function createMeter(React, useThread, getActiveRun) {
+export function createMeter(React, useThread, getActiveRun, changedIndex) {
   const { createElement: h, useEffect, useLayoutEffect, useMemo, useRef, useState } = React
   // Cache only a count keyed by each immutable completed message. Opening the
   // session pane again doesn't require tokenizing the entire history again.
@@ -192,13 +197,17 @@ export function createMeter(React, useThread, getActiveRun) {
 
   function Body({ stats, view, reading, display }) {
     const session = view === 'session'
-    if (!stats) return h('p', { className: 't3-stat-note' }, session ? '尚无已完成的轮次。' : '发送消息后开始统计。')
+    if (!stats) return h('p', { className: 't3-stat-note' },
+      session ? (stats === undefined ? '正在汇总已载入的轮次…' : '尚无已完成的轮次。') : '发送消息后开始统计。')
     const decode = stats.decode
     const caption = session ? stats.rounds + ' 轮 · ' + stats.segments + ' 个调用段' :
       [stats.model, stats.segments ? stats.segments + ' 个调用段' : null].filter(Boolean).join(' · ')
     const speed = decode ? '≈' + rateLabel(stats.rate) : display?.label ?? '—'
     const speedName = session && decode ? '会话解码均速' : display?.status ?? speedStatus(stats)
     const notes = sampleNotes(stats)
+    if (pendingLabel(stats) && display?.rate != null && !display.live) {
+      notes.push(pendingLabel(stats) + '，保留上一段正文的速度。')
+    }
     if (session) notes.push('已载入 ' + stats.rounds + ' 轮，计速 ' + stats.speedSamples +
       ' 轮，完整用量 ' + stats.covered + ' 轮。')
     if (decode) notes.push(decode.source === 'provider' ? '上报输出已扣除已知推理量。' :
@@ -256,21 +265,35 @@ export function createMeter(React, useThread, getActiveRun) {
     }, [open])
   }
 
+  function useSession(index, history, countText, enabled) {
+    const [result, setResult] = useState(null)
+    useEffect(() => {
+      if (!enabled || !history?.runs.length || !countText) return
+      return collectSession(index, history, countText, stats => setResult({ history, countText, stats }))
+    }, [index, history, countText, enabled])
+    if (!history?.runs.length) return null
+    if (result?.history === history && result.countText === countText) return result.stats
+  }
+
   return function TokenSpeed({ environmentId, threadId }) {
     const ref = useMemo(() => threadId ? { environmentId, threadId } : null, [environmentId, threadId])
     const projection = useThread(ref)?.projection
-    const run = currentRun(projection, projection && getActiveRun(projection))
-    const item = latestReply(projection, run)
+    const index = useMemo(() => createRoundIndex(changedIndex), [ref])
+    const active = useMemo(() => projection && getActiveRun(projection), [projection?.runs])
+    const run = useMemo(() => currentRun(projection, active), [projection?.runs, active])
+    const history = projection && index.sync(projection, active)
+    const item = index.item(run)
     const button = useRef(null), panel = useRef(null)
     const id = React.useId()
     const [open, setOpen] = useState(false)
     const [view, setView] = useState('current')
-    const [, tick] = useState(0)
+    const [clock, tick] = useState(0)
     useLayoutEffect(() => {
       const el = panel.current
       // toggle events can coalesce if Escape and Enter occur in the same frame.
       function before(event) {
         setOpen(event.newState === 'open')
+        if (event.newState === 'open') tick(n => n + 1)
         if (event.newState === 'closed') setView('current')
       }
       el.addEventListener('beforetoggle', before)
@@ -278,9 +301,7 @@ export function createMeter(React, useThread, getActiveRun) {
     }, [])
     usePlacement(button, panel, open)
     const encoder = useTokenizer(!!item || open)
-    const records = useMemo(() => indexRounds(projection, run, open), [projection, run, open])
-    const now = Date.now()
-    const round = roundStats(records.get(run?.id), now, encoder?.count)
+    const round = index.get(run, encoder?.count, clock)
     // Don't reintroduce a rejected interval via the live sampler once settled.
     const reading = useReading(round?.status === 'completed' ? null : item, round, encoder)
     const waiting = round?.active && round.textMs == null && round.elapsed != null
@@ -293,12 +314,11 @@ export function createMeter(React, useThread, getActiveRun) {
     const display = displaySpeed(round, reading)
     const latency = waiting ? '等首字 ' + duration(round.elapsed) :
       round?.textMs != null ? '首字 ' + approx(round.textMs) : null
-    const history = useMemo(() => open ? [...records.values()]
-      .filter(r => r.run.status === 'completed').map(r => roundStats(r, undefined, encoder?.count)) : [],
-    [records, open, encoder])
-    const previous = history.findLast(s => s.id !== run?.id)
+    const previous = open && history?.runs.findLast(s => s.id !== run?.id)
     const activeView = view === 'previous' && !previous ? 'current' : view
-    const stats = activeView === 'session' ? sessionStats(history) : activeView === 'previous' ? previous : round
+    const session = useSession(index, history, encoder?.count, open && activeView === 'session')
+    const stats = activeView === 'session' ? session : activeView === 'previous'
+      ? index.get(previous, encoder?.count) : round
     function selector(key, label) {
       return h('button', { type: 'button', 'aria-pressed': activeView === key, onClick: () => setView(key) }, label)
     }
