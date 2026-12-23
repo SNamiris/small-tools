@@ -122,12 +122,14 @@ function breakdown(events, start, end) {
   const edges = []
   const pauses = []
   let toolCount = 0
-  let incomplete = false
+  let incompleteCount = 0
+  let pending = null
   for (const event of events.values()) {
     if (!event.wait) toolCount++
+    if (event.active && event.end == null) pending = event.wait ? 'wait' : pending ?? 'tool'
     const until = event.end ?? (event.active ? end : null)
     if (start == null || end == null || event.start == null || until == null || until < event.start) {
-      incomplete = true
+      incompleteCount++
       continue
     }
     const a = Math.max(start, event.start)
@@ -149,47 +151,70 @@ function breakdown(events, start, end) {
     active[kind] += delta
     last = time
   }
-  return { toolCount, toolMs, waitMs, incomplete, pauses }
+  return { toolCount, toolMs, waitMs, incomplete: incompleteCount > 0, incompleteCount, pending, pauses }
 }
 
 // A T3 provider turn may comprise many model requests. The gaps between
 // messages include prefill after every tool call, retries and other waits.
 // Measure only independent, timed intervals with matching output counts.
-function decodeStats(record, durations, countText) {
+function decodeStats(record, durations, countText, skipped) {
   const { usage, replies, run } = record
-  if (run.status !== 'completed' || !replies.size || durations.incomplete) return null
+  if (run.status !== 'completed' || !replies.size) return null
+  const skip = (reason, count = 1) => { skipped[reason] = (skipped[reason] ?? 0) + count }
   const spans = []
   const from = timestamp(run.startedAt), to = timestamp(run.completedAt)
   for (const item of replies.values()) {
     const start = timestamp(item.startedAt)
     const end = timestamp(item.completedAt) ?? timestamp(item.updatedAt)
-    if (item.streaming || (item.status && item.status !== 'completed') ||
-        start == null || end == null || end - start < MIN_SPAN ||
-        (from != null && start < from) || (to != null && end > to) ||
-        overlapsPause(start, end, durations.pauses)) continue
-    spans.push({ start, end, item })
+    if (item.streaming || (item.status && item.status !== 'completed')) skip('unfinished')
+    else if (start == null || end == null) skip('missing')
+    else if (end < start || (from != null && start < from) || (to != null && end > to)) skip('invalid')
+    else if (end - start < MIN_SPAN) skip('short')
+    else if (overlapsPause(start, end, durations.pauses)) skip('overlap')
+    else spans.push({ start, end, item })
   }
   if (!spans.length) return null
   spans.sort((a, b) => a.start - b.start)
-  let ms = 0, last = -Infinity
-  for (const { start, end } of spans) {
-    // Overlapping messages can be revisions or parallel streams. Don't treat
-    // their combined throughput as a single decoder's speed.
-    if (start < last) return null
-    ms += end - start
-    last = end
+  // Only reject the conflicting group, including nested overlaps. Never
+  // divide the full provider count by the surviving subset of durations.
+  const clean = []
+  for (let i = 0; i < spans.length;) {
+    let j = i + 1, until = spans[i].end
+    while (j < spans.length && spans[j].start < until) {
+      until = Math.max(until, spans[j].end)
+      j++
+    }
+    if (j === i + 1) clean.push(spans[i])
+    else skip('parallel', j - i)
+    i = j
   }
+  if (!clean.length) return null
   const matched = usage && !record.events.size && !record.otherOutput &&
-    !usage.hasSubagents && spans.length === replies.size &&
-    record.turns.every(turn => spans.some(s => s.item.providerTurnId === turn.id ||
+    !usage.hasSubagents && clean.length === replies.size &&
+    record.turns.every(turn => clean.some(s => s.item.providerTurnId === turn.id ||
       (!s.item.providerTurnId && record.turns.length === 1))) &&
     usage.reasoningTokens != null
   const reported = matched ? usage.outputTokens - (usage.reasoningTokens ?? 0) : 0
-  if (reported > 0) return { ms, tokens: reported, source: 'provider', samples: spans.length }
-  if (!countText) return null
-  let tokens = 0
-  for (const { item } of spans) tokens += countText(item)
-  return valid(tokens) && tokens > 0 ? { ms, tokens, source: 'local', samples: spans.length } : null
+  if (reported > 0) {
+    const ms = clean.reduce((n, s) => n + s.end - s.start, 0)
+    return { ms, tokens: reported, source: 'provider', samples: clean.length }
+  }
+  if (!countText) {
+    skip('loading', clean.length)
+    return null
+  }
+  let tokens = 0, ms = 0, samples = 0
+  for (const { item, start, end } of clean) {
+    const n = countText(item)
+    if (!valid(n) || n === 0) {
+      skip('tokenizer')
+      continue
+    }
+    tokens += n
+    ms += end - start
+    samples++
+  }
+  return samples ? { ms, tokens, source: 'local', samples } : null
 }
 
 export function roundStats(record, now = Date.now(), countText) {
@@ -202,13 +227,14 @@ export function roundStats(record, now = Date.now(), countText) {
   const latency = time => start != null && time != null && time >= start &&
     (end == null || time <= end) ? time - start : null
   const durations = breakdown(record.events, start, end)
-  const decode = decodeStats(record, durations, countText)
+  const skipped = {}
+  const decode = decodeStats(record, durations, countText, skipped)
   const rate = decode ? decode.tokens * 1000 / decode.ms : null
   const wallRate = usage && elapsed >= MIN_SPAN ? usage.outputTokens * 1000 / elapsed : null
   return {
     id: run.id, active, status: run.status, elapsed, rate, wallRate, decode, usage, segments: turns.length,
     model: turns.at(-1)?.model ?? run.modelSelection?.model,
-    firstMs: latency(first), textMs: latency(firstText), ...durations,
+    firstMs: latency(first), textMs: latency(firstText), skipped, ...durations,
   }
 }
 
@@ -222,6 +248,10 @@ export function sessionStats(rounds) {
     source: measured.every(d => d.source === measured[0].source) ? measured[0].source : 'mixed',
   } : null
   const usage = combine(finished.flatMap(r => r.usage ? [r.usage] : []))
+  const skipped = {}
+  for (const round of finished) {
+    for (const [reason, n] of Object.entries(round.skipped)) skipped[reason] = (skipped[reason] ?? 0) + n
+  }
   const mean = key => {
     const samples = finished.filter(r => r[key] != null)
     return samples.length ? sum(samples, key) / samples.length : null
@@ -234,6 +264,6 @@ export function sessionStats(rounds) {
     toolMs: sum(timed, 'toolMs'), waitMs: sum(timed, 'waitMs'),
     toolCount: sum(finished, 'toolCount'), incomplete: timed.length !== finished.length || timed.some(r => r.incomplete),
     decode, rate: decode ? decode.tokens * 1000 / decode.ms : null,
-    usage,
+    usage, skipped, incompleteCount: sum(finished, 'incompleteCount'),
   }
 }

@@ -158,3 +158,45 @@ test('Rejects burst replies, missing timings, overlapping tools and ambiguous ou
   const unknown = { ...turn, turnTokenUsage: { ...usage, reasoningTokens: undefined } }
   assert.equal(stats({ providerTurns: [unknown] }, run, () => 64).decode.source, 'local')
 })
+
+test('Missing tool timing preserves clean text and only excludes known pause intervals', () => {
+  const bad = { ...item, id: 'bad', type: 'command_execution', startedAt: null, completedAt: 2200 }
+  const pause = { ...item, id: 'wait', type: 'approval_request', startedAt: 2000, completedAt: 2400 }
+  const blocked = { ...item, id: 'blocked', startedAt: 1500, completedAt: 2200 }
+  const s = stats({ turnItems: [bad, blocked, pause, item] }, run, () => 112)
+  assert.equal(s.incompleteCount, 1)
+  assert.equal(s.waitMs, 400)
+  assert.equal(s.rate, 35)
+  assert.equal(s.decode.source, 'local')
+  assert.equal(s.skipped.overlap, 1)
+  assert.match(displaySpeed(s).title, /1 条工具或等待记录计时不全/)
+  const live = stats({ turnItems: [bad, item] }, { ...run, status: 'running' })
+  assert.equal(displaySpeed(live, { rate: 20, live: true }).label, '≈20.0')
+})
+
+test('Isolates overlapping clusters and failed counts, including nested intervals', () => {
+  const messages = [[1100, 2000], [1150, 1600], [1900, 2500], [2500, 3200], [3300, 4500], [5000, 5050]]
+    .map(([startedAt, completedAt], i) => ({ ...item, id: String(i), startedAt, completedAt }))
+  const s = stats({ turnItems: messages }, run, m => m.id === '3' ? NaN : 48)
+  assert.deepEqual(s.decode, { samples: 1, tokens: 48, ms: 1200, source: 'local' })
+  assert.equal(s.rate, 40)
+  assert.deepEqual(s.skipped, { short: 1, parallel: 3, tokenizer: 1 })
+  assert.match(displaySpeed(s).title, /3 段（多段正文时间重叠）/)
+  assert.equal(s.usage.outputTokens, 190)
+})
+
+test('Unavailable readings explain filtering, streaming and tokenizer states', () => {
+  const status = list => displaySpeed(stats({ providerTurns: [], turnItems: list }, run, () => NaN)).status
+  assert.match(status([]), /没有可计时的正文/)
+  assert.match(status([{ ...item, completedAt: 2600 }]), /300 毫秒/)
+  assert.match(status([{ ...item, startedAt: null }]), /缺少正文起止时间/)
+  assert.match(status([item]), /分词器未能/)
+  assert.match(status([item, { ...item, id: 'x' }]), /多段正文时间重叠/)
+  assert.match(status([item, { ...item, id: 'x', type: 'command_execution' }]), /正文与工具或等待重叠/)
+  assert.match(displaySpeed(stats()).status, /解码均速/)
+  assert.match(displaySpeed(stats({providerTurns: []})).status, /正在加载分词器/)
+  assert.match(displaySpeed(null, { reason: 'warming' }).status, /采集/)
+  assert.match(displaySpeed({ active: true, pending: 'tool' }).status, /执行工具/)
+  assert.match(displaySpeed({ active: true, pending: 'wait' }).status, /审批/)
+  assert.match(displaySpeed(null).status, /等待回复正文/)
+})

@@ -1,4 +1,4 @@
-import { currentRun, latestReply, SpeedSampler, timestamp } from './speed.js'
+import { currentRun, latestReply, MIN_SPAN, SpeedSampler, timestamp } from './speed.js'
 import { indexRounds, roundStats, sessionStats } from './stats.js'
 
 const gauge = 'M2.8 18a10 10 0 1 1 18.4 0M12 14l5-6M3 18h18'
@@ -27,18 +27,45 @@ function hitRate(u) {
   return ratio < 1 && ratio >= 0.9995 ? '>99.9%' : (100 * ratio).toFixed(1) + '%'
 }
 
+const reasons = {
+  missing: '缺少正文起止时间', invalid: '正文时间戳异常',
+  short: '正文不足 ' + MIN_SPAN + ' 毫秒', overlap: '正文与工具或等待重叠',
+  parallel: '多段正文时间重叠', unfinished: '正文未完整结束',
+  loading: '正在加载分词器', tokenizer: '本地分词器未能加载或计数',
+  warming: '正在采集正文样本', noGrowth: '未检测到新增 token',
+}
+
+function speedStatus(round, reading) {
+  if (round?.decode) return '正文解码均速'
+  if (reading?.error) return reasons.tokenizer
+  if (reading?.paused) return '等待下一段正文'
+  if (reading?.rate != null) {
+    if (reading.live) return '实时解码速度'
+    return reading.partial ? '已观测片段解码速度' : '单段解码均速'
+  }
+  if (round?.active && round.pending) return round.pending === 'wait' ? '等待审批或输入' : '正在执行工具'
+  const issue = reading?.reason ?? Object.keys(round?.skipped ?? {})[0]
+  if (issue) return reasons[issue]
+  return round && !round.active ? '本轮没有可计时的正文' : '等待回复正文'
+}
+
+function sampleNotes(stats) {
+  const lines = []
+  const entries = Object.entries(stats?.skipped ?? {}).filter(([key]) => key !== 'loading')
+  if (entries.length && (stats.decode || entries.length > 1)) {
+    lines.push('已跳过 ' + entries.map(([key, n]) => n + ' 段（' + reasons[key] + '）').join('、') + '。')
+  }
+  if (stats?.incompleteCount) lines.push(stats.incompleteCount + ' 条工具或等待记录计时不全，仅统计已知区间。')
+  return lines
+}
+
 export function displaySpeed(round, reading) {
   const decode = round?.decode
   const native = decode?.source === 'provider'
   const rate = decode ? round.rate : reading?.rate
   const live = !decode && reading?.live && rate != null
   const label = (rate != null ? '≈' : '') + rateLabel(rate)
-  const status = decode ? '正文解码均速' :
-    reading?.error ? '本地分词器未能加载或计数' :
-    reading?.paused ? '等待下一段正文' :
-    live ? '实时解码速度' :
-    rate != null ? (reading.partial ? '已观测片段解码速度' : '单段解码均速') :
-    (reading && !reading.live) || round?.status === 'completed' ? '可用的时间样本不足' : '等待回复正文'
+  const status = speedStatus(round, reading)
   const lines = [rate == null ? status : status + ' ' + label + ' tok/s']
   if (decode) lines.push('计速正文 ' + count(decode.tokens) + ' tokens · ' + duration(decode.ms))
   else if (reading?.tokens != null) {
@@ -49,7 +76,7 @@ export function displaySpeed(round, reading) {
     '仅按正文输出区间估速，排除工具和段间等待。'
   return {
     native, label, live, status, rate, aria: lines.join('，'),
-    title: [...lines, explanation, '点击查看用时和用量'].join('\n'),
+    title: [...lines, ...sampleNotes(round), explanation, '点击查看用时和用量'].join('\n'),
   }
 }
 
@@ -77,7 +104,7 @@ export function createMeter(React, useThread, getActiveRun) {
             } catch { return NaN }
           },
         })
-      }, () => { if (!cancelled) setEncoder({ error: true }) })
+      }, () => { if (!cancelled) setEncoder({ error: true, count: () => NaN }) })
       return () => { cancelled = true }
     }, [needed, encoder])
     return encoder
@@ -110,8 +137,10 @@ export function createMeter(React, useThread, getActiveRun) {
         setReading({ id: item.id, error: true })
       }
     }, [item, resumeAt, encoder])
-    return item && reading?.id === item.id
-      ? (round?.incomplete ? { ...reading, rate: null } : reading) : null
+    if (!item) return null
+    if (encoder?.error) return { error: true }
+    if (!encoder) return { reason: 'loading' }
+    return reading?.id === item.id ? reading : null
   }
 
   function row(label, value, note) {
@@ -140,8 +169,8 @@ export function createMeter(React, useThread, getActiveRun) {
         h('i', { style: { flexGrow: waitMs } })),
       h('dl', { className: 't3-stat-times' },
         row('模型估时', modelMs != null ? '≈' + duration(modelMs) : '—', '总用时扣除工具与交互等待，包含网络等开销'),
-        row('工具 ' + stats.toolCount + ' 次', incomplete ? '—' : duration(toolMs), '并行工具按实际重叠区间合并'),
-        row('交互等待', incomplete ? '—' : duration(waitMs), '等待审批或补充信息的时间')),
+        row('工具 ' + stats.toolCount + ' 次', incomplete && !toolMs ? '—' : duration(toolMs), '并行工具按实际重叠区间合并'),
+        row('交互等待', incomplete && !waitMs ? '—' : duration(waitMs), '等待审批或补充信息的时间')),
       h('dl', { className: 't3-stat-pairs' },
         row(average + '首响应', approx(stats.firstMs), '从本轮启动到首次正文、思考或工具事件'),
         row(average + '首字', approx(stats.textMs), '从本轮启动到首条正文开始，按事件时间估算')))
@@ -168,14 +197,13 @@ export function createMeter(React, useThread, getActiveRun) {
     const caption = session ? stats.rounds + ' 轮 · ' + stats.segments + ' 个调用段' :
       [stats.model, stats.segments ? stats.segments + ' 个调用段' : null].filter(Boolean).join(' · ')
     const speed = decode ? '≈' + rateLabel(stats.rate) : display?.label ?? '—'
-    const speedName = session ? '会话解码均速' : decode ? '正文解码均速' : display?.status ?? '正文解码均速'
-    const notes = []
+    const speedName = session && decode ? '会话解码均速' : display?.status ?? speedStatus(stats)
+    const notes = sampleNotes(stats)
     if (session) notes.push('已载入 ' + stats.rounds + ' 轮，计速 ' + stats.speedSamples +
       ' 轮，完整用量 ' + stats.covered + ' 轮。')
     if (decode) notes.push(decode.source === 'provider' ? '上报输出已扣除已知推理量。' :
       decode.source === 'mixed' ? '合并上报和本地分词样本。' : '计速正文按本地分词估算。')
-    else if (!stats.active && display?.rate == null) notes.push('缺少可独立计时的正文。')
-    notes.push('仅按正文输出区间估速，跳过工具和等待。用量仍统计主代理完整输出。')
+    notes.push('仅按正文输出区间估速，跳过工具和等待。完整用量另计。')
     return h(React.Fragment, null,
       h('div', { className: 't3-stat-caption', title: caption }, caption),
       h('dl', { className: 't3-stat-summary' },

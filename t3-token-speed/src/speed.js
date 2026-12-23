@@ -45,7 +45,7 @@ export class SpeedSampler {
     const end = timestamp(item.completedAt) ?? timestamp(item.updatedAt) ?? (live ? now : null)
     const start = timestamp(item.startedAt)
     const tokens = this.counter.update(item.text)
-    if (end == null) return { live, rate: null, tokens, elapsed: 0, partial: true }
+    if (end == null) return { live, rate: null, tokens, elapsed: 0, partial: true, reason: 'missing' }
     const samples = this.samples
     if (samples.length && end < samples.at(-1).time) {
       samples.length = 0
@@ -65,11 +65,16 @@ export class SpeedSampler {
     // it. No tokens from the gap are assigned to the following output.
     if (resumeAt != null && base.time < resumeAt) {
       base = samples.find(s => s.time >= resumeAt)
-      if (!base) return { live, rate: null, tokens, elapsed: 0, partial: true }
+      if (!base) return { live, rate: null, tokens, elapsed: 0, partial: true, reason: 'overlap' }
     }
     const elapsed = end - base.time
     const delta = tokens - base.tokens
     const rate = elapsed >= MIN_SPAN && delta > 0 ? delta * 1000 / elapsed : null
-    return { live, rate, tokens, elapsed, partial: base.tokens > 0 }
+    const reason = rate != null ? null :
+      resumeAt != null && elapsed === 0 ? 'overlap' :
+      live && (elapsed < MIN_SPAN || delta <= 0) ? 'warming' :
+      start == null && elapsed === 0 ? 'missing' :
+      start > end ? 'invalid' : elapsed < MIN_SPAN ? 'short' : 'noGrowth'
+    return { live, rate, tokens, elapsed, partial: base.tokens > 0, reason }
   }
 }
