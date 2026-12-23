@@ -1,0 +1,137 @@
+import { createHash } from 'node:crypto'
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs'
+import { dirname, join, posix } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import assert from 'node:assert/strict'
+
+const root = dirname(fileURLToPath(import.meta.url))
+const out = join(root, 'frontend')
+const archive = join(process.env.LOCALAPPDATA, 'Programs', 't3code', 'resources', 'server.asar')
+const hash = bytes => createHash('sha256').update(bytes).digest('hex')
+const chat = 'assets/ChatView-VAnpY6qP.js'
+const expected = {
+  [chat]: '4a36e95ab4e2130ce0a55445a0d559c6f62d2652a208271e0f01003ff017b669',
+  'assets/PierreEntryIcon-CBgEP0BP.js': 'efade9b33e0d8c60c1b8dd7b74d8eb1a993db970c1d9081b885a4737df83e45a',
+  'assets/ownerWindow-C16ireSR.js': 'a93ba132454994fcf790c97264c20a5bb869f65d534e8d6b89cba8c4c80bfa95',
+}
+
+function patchOnce(text, match, replacement) {
+  assert.equal(text.split(match).length, 2, 'Missing or ambiguous integration point: ' + match)
+  return text.replace(match, () => replacement)
+}
+
+function integrate(text) {
+  // In 0.1.17 the composer already tracks a (environment) and y (active thread).
+  // ov subscribes to the full stream, unlike the quiet hook used by ChatView.
+  const imports = [
+    'import {ov as useSpeedThread} from "./PierreEntryIcon-CBgEP0BP.js";',
+    'import {createMeter as makeLocalMeter} from "./local-speed/meter.js";',
+  ].join('\n')
+  const anchor = 'children:Zd}),(0,$.jsxs)(dD,{compact:Wa,'
+  const meter = '(0,$.jsx)(LocalTokenSpeed,{environmentId:a,threadId:y},JSON.stringify([a,y]))'
+  const body = patchOnce(text, anchor, 'children:Zd}),' + meter + ',(0,$.jsxs)(dD,{compact:Wa,')
+  return imports + '\n' + body + '\nconst LocalTokenSpeed=makeLocalMeter(Z,useSpeedThread,la);\n'
+}
+
+// Read only the bundled web app, never Electron main/preload or local user data.
+function bundledClient() {
+  const fd = openSync(archive, 'r')
+  try {
+    function read(start, length) {
+      const buf = Buffer.alloc(length)
+      assert.equal(readSync(fd, buf, 0, length, start), length, 'Incomplete ASAR')
+      return buf
+    }
+    const prefix = read(0, 16)
+    const base = 8 + prefix.readUInt32LE(4)
+    const tree = JSON.parse(read(16, prefix.readUInt32LE(12)))
+    function unpack(file) {
+      assert(file.offset !== undefined && !file.link && !file.unpacked)
+      const bytes = read(base + Number(file.offset), file.size)
+      assert.equal(hash(bytes), file.integrity.hash, 'Bundled file checksum mismatch')
+      return bytes
+    }
+    const version = JSON.parse(unpack(tree.files['package.json'])).version
+    assert.equal(version, '0.1.17', 'T3 changed. Check the frontend integration before rebuilding.')
+    const result = new Map()
+    function walk(folder, path = '') {
+      for (const [key, entry] of Object.entries(folder.files)) {
+        assert(!/[\\/:]/.test(key) && key !== '.' && key !== '..')
+        if (entry.files) walk(entry, path + key + '/')
+        else result.set(path + key, unpack(entry))
+      }
+    }
+    walk(tree.files.apps.files.server.files.dist.files.client)
+    for (const [file, digest] of Object.entries(expected)) {
+      assert.equal(hash(result.get(file)), digest, 'Incompatible T3 client: ' + file)
+    }
+    console.log('Verified bundled T3', version, result.size, 'files')
+    return result
+  } finally {
+    closeSync(fd)
+  }
+}
+
+const files = bundledClient()
+files.set(chat, Buffer.from(integrate(files.get(chat).toString())))
+const local = 'assets/local-speed/'
+for (const filename of ['meter.css', 'meter.js', 'speed.js', 'stats.js']) {
+  files.set(local + filename, readFileSync(join(root, 'src', filename)))
+}
+// T3 serves all local builds at the same origin. Version our resources before
+// Vite loads the first module so a reload cannot reuse an older meter.
+const versioned = path => '/' + path + '?v=' + hash(files.get(path)).slice(0, 16)
+const imports = Object.fromEntries([chat, local + 'meter.js', local + 'speed.js', local + 'stats.js']
+  .map(path => ['/' + path, versioned(path)]))
+const head = [
+  '<head>',
+  '    <script type="importmap">' + JSON.stringify({ imports }) + '</script>',
+  '    <link rel="stylesheet" href="' + versioned(local + 'meter.css') + '" />',
+].join('\n')
+files.set('index.html', Buffer.from(patchOnce(files.get('index.html').toString(), '<head>', head)))
+
+// Only ship the selected encoding and its static ES module dependencies.
+const pkg = join(root, 'node_modules', 'gpt-tokenizer')
+function copyModule(path) {
+  assert(!path.startsWith('..') && !posix.isAbsolute(path) && !path.includes('\\'))
+  const name = local + 'tokenizer/' + path
+  if (files.has(name)) return
+  const data = readFileSync(join(pkg, 'esm', path))
+  files.set(name, data)
+  for (const match of data.toString().matchAll(/^import\s+(?:[^\n]*?\sfrom\s+)?["']([^"']+)["']/gm)) {
+    assert(match[1].startsWith('.'), 'Unexpected external module: ' + match[1])
+    copyModule(posix.join(posix.dirname(path), match[1]))
+  }
+}
+copyModule('encoding/o200k_base.js')
+files.set(local + 'tokenizer/LICENSE', readFileSync(join(pkg, 'LICENSE')))
+
+// Never overwrite a hand-edited frontend. Publish index.html last for T3's watcher.
+const manifest = join(root, 'build-manifest.json')
+const prior = existsSync(manifest) ? JSON.parse(readFileSync(manifest)) : {}
+const next = {}
+const changes = []
+for (const [file, data] of files) {
+  const target = join(out, file)
+  for (let path = target; path !== root; path = dirname(path)) {
+    if (existsSync(path)) assert(!lstatSync(path).isSymbolicLink(), 'Unexpected link: ' + path)
+  }
+  next[file] = hash(data)
+  if (existsSync(target)) {
+    const current = hash(readFileSync(target))
+    if (current === next[file]) continue
+    assert.equal(current, prior[file], 'Locally modified file: ' + file)
+  }
+  if (file !== 'index.html') changes.push(file)
+  else changes.push(null)
+}
+if (changes.length) {
+  for (const name of [...changes.filter(Boolean), 'index.html']) {
+    const target = join(out, name)
+    mkdirSync(dirname(target), { recursive: true })
+    writeFileSync(target, files.get(name))
+    assert.equal(hash(readFileSync(target)), next[name])
+  }
+  writeFileSync(manifest, JSON.stringify(next, null, 2) + '\n')
+}
+console.log('Custom frontend:', out, '(' + files.size + ' files, ' + changes.length + ' changed)')

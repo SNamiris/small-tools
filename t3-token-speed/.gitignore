@@ -1,0 +1,7 @@
+# Local dependencies and a generated copy of the installed T3 Code client.
+/node_modules/
+/frontend/
+/build-manifest.json
+
+# Optional local screenshots from the browser test.
+/test/*.png
