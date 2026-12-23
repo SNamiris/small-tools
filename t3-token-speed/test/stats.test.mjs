@@ -185,6 +185,22 @@ test('Isolates overlapping clusters and failed counts, including nested interval
   assert.equal(s.usage.outputTokens, 190)
 })
 
+test('Stale active tool flags cannot block settled replies, known pauses survive missing run times', () => {
+  const tool = { ...item, id: 'tool', type: 'command_execution', startedAt: 1100,
+    completedAt: null, status: 'running' }
+  const result = stats({ turnItems: [tool, item] }, run, () => 112)
+  assert.equal(result.incompleteCount, 1)
+  assert.equal(result.rate, 35)
+  assert.equal(result.pending, null)
+  const active = stats({ turnItems: [tool, item] }, { ...run, status: 'running' })
+  assert.equal(active.pending, 'tool')
+  assert.equal(active.toolMs, 3900)
+  const missing = stats({ turnItems: [{ ...tool, completedAt: 5400 }, item] },
+    { ...run, startedAt: null, completedAt: null }, () => 112)
+  assert.equal(missing.rate, null)
+  assert.equal(missing.skipped.overlap, 1)
+})
+
 test('Unavailable readings explain filtering, streaming and tokenizer states', () => {
   const status = list => displaySpeed(stats({ providerTurns: [], turnItems: list }, run, () => NaN)).status
   assert.match(status([]), /没有可计时的正文/)

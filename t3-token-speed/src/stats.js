@@ -118,7 +118,7 @@ export function indexRounds(projection, current, withHistory = false) {
 
 // Sweep an interval union. Parallel tools count once, and a request waiting
 // for user input takes priority over the tool that opened it.
-function breakdown(events, start, end) {
+function breakdown(events, start, end, runActive) {
   const edges = []
   const pauses = []
   let toolCount = 0
@@ -126,14 +126,15 @@ function breakdown(events, start, end) {
   let pending = null
   for (const event of events.values()) {
     if (!event.wait) toolCount++
-    if (event.active && event.end == null) pending = event.wait ? 'wait' : pending ?? 'tool'
-    const until = event.end ?? (event.active ? end : null)
-    if (start == null || end == null || event.start == null || until == null || until < event.start) {
+    const ongoing = runActive && event.active && event.end == null
+    if (ongoing) pending = event.wait ? 'wait' : pending ?? 'tool'
+    const until = ongoing ? end : event.end
+    if (event.start == null || until == null || until < event.start) {
       incompleteCount++
       continue
     }
-    const a = Math.max(start, event.start)
-    const b = Math.min(end, until)
+    const a = Math.max(start ?? event.start, event.start)
+    const b = Math.min(end ?? until, until)
     if (b <= a) continue
     const kind = event.wait ? 1 : 0
     edges.push([a, kind, 1], [b, kind, -1])
@@ -226,7 +227,7 @@ export function roundStats(record, now = Date.now(), countText) {
   const elapsed = start != null && end != null && end >= start ? end - start : null
   const latency = time => start != null && time != null && time >= start &&
     (end == null || time <= end) ? time - start : null
-  const durations = breakdown(record.events, start, end)
+  const durations = breakdown(record.events, start, end, active)
   const skipped = {}
   const decode = decodeStats(record, durations, countText, skipped)
   const rate = decode ? decode.tokens * 1000 / decode.ms : null
