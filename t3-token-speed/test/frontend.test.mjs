@@ -90,8 +90,10 @@ test('Bundled T3 composer supports local streaming, pause, completion and thread
       window.states[id] = { projection }
       root.render(h('div', { 'data-chat-composer-actions': 'right',
         className: 'relative flex min-w-0 flex-1 flex-nowrap items-center justify-end gap-2' },
-        h('div', { className: 'flex min-w-0 flex-1 justify-end' }, 'GPT · Ultra'),
-        h(TestMeter, { environmentId: 'fixture', threadId: id }),
+        h('div', { 'data-chat-composer-controls': 'footer',
+          className: 'relative flex min-w-0 flex-1 items-center justify-end gap-0.5' },
+          h(TestMeter, { environmentId: 'fixture', threadId: id }),
+          h('button', null, 'GPT · Ultra')),
         h('button', { style: { width: 32, height: 32 } }, '↑')))
     }
   }, chat)
@@ -121,7 +123,9 @@ test('Bundled T3 composer supports local streaming, pause, completion and thread
     await page.setViewportSize({ width, height: 480 })
     const rect = await meter.boundingBox()
     const button = await page.getByRole('button', { name: '↑', exact: true }).boundingBox()
-    assert(rect.width > 45 && rect.x >= 0 && rect.x + rect.width <= button.x && button.x + button.width <= width)
+    const model = await page.getByRole('button', { name: 'GPT · Ultra' }).boundingBox()
+    assert(rect.width > 45 && rect.x >= 0 && rect.x + rect.width <= model.x)
+    assert(model.x + model.width <= button.x && button.x + button.width <= width)
   }
   await page.setViewportSize({ width: 980, height: 480 })
   await waitFor('idle', '—')

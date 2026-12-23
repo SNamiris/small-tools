@@ -193,7 +193,7 @@ export function createMeter(React, useThread, getActiveRun) {
   function usePlacement(button, panel, open) {
     useLayoutEffect(() => {
       const trigger = button.current
-      const parent = trigger.parentElement
+      const parent = trigger.closest('[data-chat-composer-actions]') ?? trigger.parentElement
       const resize = () => {
         trigger.dataset.narrow = String(parent.clientWidth < 580)
       }
@@ -277,6 +277,7 @@ export function createMeter(React, useThread, getActiveRun) {
     return h(React.Fragment, null,
       h('button', {
         type: 'button', ref: button, popoverTarget: id, 'aria-haspopup': 'dialog', 'aria-expanded': open,
+        'data-resting-controls-separator': 'true',
         className: 't3-local-speed text-muted-foreground',
         'data-speed': display.live ? 'live' : display.rate != null ? 'average' : 'idle',
         'data-source': display.native ? 'provider' : 'local',

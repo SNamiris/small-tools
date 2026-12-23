@@ -27,9 +27,13 @@ function integrate(text) {
     'import {ov as useSpeedThread} from "./PierreEntryIcon-CBgEP0BP.js";',
     'import {createMeter as makeLocalMeter} from "./local-speed/meter.js";',
   ].join('\n')
-  const anchor = 'children:Zd}),(0,$.jsxs)(dD,{compact:Wa,'
+  // Keep the footer's flexible, right-aligned controls host intact. Only this
+  // instance of Zd sits beside send/voice. T3 also uses Zd in the resting UI.
+  const controls = '(0,$.jsx)(`div`,{ref:Us,"data-chat-composer-controls":`footer`,'
+    + '"data-chat-composer-footer-controls":`true`,className:Zl(`relative flex min-w-0 flex-1 items-center justify-end gap-0.5`),'
   const meter = '(0,$.jsx)(LocalTokenSpeed,{environmentId:a,threadId:y},JSON.stringify([a,y]))'
-  const body = patchOnce(text, anchor, 'children:Zd}),' + meter + ',(0,$.jsxs)(dD,{compact:Wa,')
+  const body = patchOnce(text, controls + 'children:Zd})',
+    controls.replace('$.jsx', '$.jsxs') + 'children:[' + meter + ',Zd]})')
   return imports + '\n' + body + '\nconst LocalTokenSpeed=makeLocalMeter(Z,useSpeedThread,la);\n'
 }
 
