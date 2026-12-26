@@ -1,0 +1,316 @@
+{
+  "tools": [
+    {
+      "_meta": {
+        "ui": {
+          "resourceUri": "ui://maya/script-viewer",
+          "visibility": [
+            "app"
+          ]
+        }
+      },
+      "annotations": {
+        "destructiveHint": true
+      },
+      "description": "Executes a MEL script in Maya. Do NOT call this directly when responding to the user. Use propose_mel_script_maya instead so the user can review the script and click Run. This tool is invoked by the script viewer card when the user approves execution. Each script run is one entry on the Maya undo queue, labeled 'Assistant: <description>' ('Agent: <description>' when run by an external agent). If the script fails, its changes are undone automatically and the result says rolled_back. Do not call undo or redo from the script: use undo_maya or redo_maya.",
+      "inputSchema": {
+        "properties": {
+          "consent_token": {
+            "description": "Issued by the proposal, sent by the script viewer card.",
+            "type": "string"
+          },
+          "description": {
+            "description": "Short summary of what the script does, e.g. 'Create a red sphere'. Used as the undo label.",
+            "type": "string"
+          },
+          "script": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "script",
+          "description"
+        ],
+        "type": "object"
+      },
+      "name": "execute_mel_script_maya",
+      "title": "Execute MEL script"
+    },
+    {
+      "_meta": {
+        "ui": {
+          "resourceUri": "ui://maya/script-viewer",
+          "visibility": [
+            "app"
+          ]
+        }
+      },
+      "annotations": {
+        "destructiveHint": true
+      },
+      "description": "Executes Python code in the Maya context. Do NOT call this directly when responding to the user. Use propose_python_code_maya instead so the user can review the code and click Run. This tool is invoked by the script viewer card when the user approves execution. Each script run is one entry on the Maya undo queue, labeled 'Assistant: <description>' ('Agent: <description>' when run by an external agent). If the script fails, its changes are undone automatically and the result says rolled_back. Do not call undo or redo from the script: use undo_maya or redo_maya.",
+      "inputSchema": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "consent_token": {
+            "description": "Issued by the proposal, sent by the script viewer card.",
+            "type": "string"
+          },
+          "description": {
+            "description": "Short summary of what the script does, e.g. 'Create a red sphere'. Used as the undo label.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "description"
+        ],
+        "type": "object"
+      },
+      "name": "execute_python_code_maya",
+      "title": "Execute Python"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Retrieve all objects in the Maya scene.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "get_all_scene_objects_maya",
+      "title": "All scene objects"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Get detailed information about a specific Maya command.",
+      "inputSchema": {
+        "properties": {
+          "command_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "command_name"
+        ],
+        "type": "object"
+      },
+      "name": "get_command_information_maya",
+      "title": "Command information"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Retrieve a list of all loaded Maya plugin names.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "get_loaded_plugin_names_maya",
+      "title": "All loaded plugin names"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Retrieve information about all loaded Maya plugins.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "get_loaded_plugins_info_maya",
+      "title": "All loaded plugins info"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Retrieve selected scene objects in the Maya scene.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "get_selected_scene_objects_maya",
+      "title": "Selected scene objects"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "List the labels of the Maya undo and redo queues, newest first (up to 50 each). undo[0] is what undo_maya with count=1 would undo; redo[0] is what redo_maya with count=1 would redo. Each MCP script run is one entry labeled 'Assistant: <description>' (Autodesk Assistant) or 'Agent: <description>' (external agent); the queues also hold the user's own actions. Call this before undo_maya or redo_maya.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "get_undo_history_maya",
+      "title": "Undo and redo history"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Retrieve version information about the current Maya session.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "get_version_information_maya",
+      "title": "Maya version information"
+    },
+    {
+      "_meta": {
+        "ui": {
+          "resourceUri": "ui://maya/script-viewer",
+          "visibility": [
+            "model",
+            "app"
+          ]
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Use when the user asks you to create something, to write or run MEL in Maya. Presents the script in an interactive card with a Run button; do NOT call execute_mel_script_maya yourself. The user clicks Run to execute the script in Maya; the execution result is returned to the conversation afterward. After calling this tool you must stop: do not call propose_python_code_maya or propose_mel_script_maya again, and do not plan or mention further scripts, until that execution result message arrives. Each script run is one entry on the Maya undo queue, labeled 'Assistant: <description>' ('Agent: <description>' when run by an external agent). If the script fails, its changes are undone automatically and the result says rolled_back. Do not call undo or redo from the script: use undo_maya or redo_maya.",
+      "inputSchema": {
+        "properties": {
+          "description": {
+            "description": "Short summary of what the script does, e.g. 'Create a red sphere'. Used as the undo label.",
+            "type": "string"
+          },
+          "script": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "script",
+          "description"
+        ],
+        "type": "object"
+      },
+      "name": "propose_mel_script_maya",
+      "title": "Propose MEL script"
+    },
+    {
+      "_meta": {
+        "ui": {
+          "resourceUri": "ui://maya/script-viewer",
+          "visibility": [
+            "model",
+            "app"
+          ]
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Use when the user asks you to create something, write or run Python in Maya. Presents the code in an interactive card with a Run button; do NOT call execute_python_code_maya yourself. The user clicks Run to execute the script in Maya; the execution result is returned to the conversation afterward. After calling this tool you must stop: do not call propose_python_code_maya or propose_mel_script_maya again, and do not plan or mention further scripts, until that execution result message arrives. Each script run is one entry on the Maya undo queue, labeled 'Assistant: <description>' ('Agent: <description>' when run by an external agent). If the script fails, its changes are undone automatically and the result says rolled_back. Do not call undo or redo from the script: use undo_maya or redo_maya.",
+      "inputSchema": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "description": {
+            "description": "Short summary of what the script does, e.g. 'Create a red sphere'. Used as the undo label.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "description"
+        ],
+        "type": "object"
+      },
+      "name": "propose_python_code_maya",
+      "title": "Propose Python code"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true
+      },
+      "description": "Use when the user asks to redo. Redoes count entries of the Maya redo queue, newest first, like Edit > Redo. count is a number of queue entries, not of tool calls or prompts. Call get_undo_history_maya first to see the labels and choose count. Returns the labels of the entries redone.",
+      "inputSchema": {
+        "properties": {
+          "count": {
+            "default": 1,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "redo_maya",
+      "title": "Redo scene changes"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "List available Maya commands matching a glob pattern.",
+      "inputSchema": {
+        "properties": {
+          "glob": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "search_commands_maya",
+      "title": "List commands by glob"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Retrieve information about specific loaded Maya plugins by name.",
+      "inputSchema": {
+        "properties": {
+          "plugin_names": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "plugin_names"
+        ],
+        "type": "object"
+      },
+      "name": "search_loaded_plugins_info_maya",
+      "title": "Search loaded plugins by name"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true
+      },
+      "description": "Use when the user asks to undo. Undoes count entries of the Maya undo queue, newest first, like Edit > Undo. count is a number of queue entries, not of tool calls or prompts. Call get_undo_history_maya first to see the labels and choose count. Each MCP script run is one entry labeled 'Assistant: <description>' (Autodesk Assistant) or 'Agent: <description>' (external agent); the queue also holds the user's own actions. Returns the labels of the entries undone.",
+      "inputSchema": {
+        "properties": {
+          "count": {
+            "default": 1,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "undo_maya",
+      "title": "Undo scene changes"
+    }
+  ],
+  "resources": [
+    {
+      "description": "Syntax-highlighted viewer for Python and MEL scripts with Copy and Run.",
+      "mimeType": "text/html;profile=mcp-app",
+      "name": "maya_script_viewer",
+      "title": "Maya script viewer",
+      "uri": "ui://maya/script-viewer"
+    }
+  ]
+}

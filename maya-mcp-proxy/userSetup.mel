@@ -1,0 +1,19 @@
+// Maya 2027.3: start the built-in MCP server after the interactive UI is ready.
+global proc startMayaMcpProxyServer()
+{
+    if (!`exists mcpBridge` || `getenv "ADSK_MAYA_MCP_LEVEL_BRIDGE"` == "0") return;
+    if (`mcpBridge -query` != 0) return;
+
+    // Keep Maya's own tool level, token preferences and consent dialog.
+    if (!`exists prefsRefreshMcpBridgeState`) {
+        source "updatePrefWndUI.mel";
+    }
+    mcpSetBridgeEnabled(1);
+    if (`mcpBridge -query` == 0) {
+        warning "Maya MCP is off. Check the MCP preferences to start it manually.";
+    }
+}
+
+if (!`about -batch`) {
+    evalDeferred -lowestPriority "startMayaMcpProxyServer()";
+}
